@@ -45,11 +45,12 @@ type MigrationResult struct {
 
 // Runner applies migrations sequentially.
 type Runner struct {
-	eng      engine.Engine
-	dialect  engine.Dialect
-	pre      []checks.PreCheck
-	post     []checks.PostCheck
-	checksum bool
+	eng             engine.Engine
+	dialect         engine.Dialect
+	pre             []checks.PreCheck
+	post            []checks.PostCheck
+	checksum        bool
+	requireRollback bool
 }
 
 // Option configures a Runner.
@@ -61,6 +62,13 @@ type Option func(*Runner)
 // were restored.
 func WithChecksum(enabled bool) Option {
 	return func(r *Runner) { r.checksum = enabled }
+}
+
+// WithRequireRollback makes a missing down migration a critical finding
+// instead of an informational one, for teams that mandate reversible
+// migrations.
+func WithRequireRollback(required bool) Option {
+	return func(r *Runner) { r.requireRollback = required }
 }
 
 func New(eng engine.Engine, opts ...Option) *Runner {
@@ -263,11 +271,17 @@ func (r *Runner) verifyRollback(ctx context.Context, db *sql.DB, file string, be
 func (r *Runner) applyDownMigration(ctx context.Context, db *sql.DB, file string, res *MigrationResult) bool {
 	down := findDownFile(file)
 	if down == "" {
-		res.Rollback = append(res.Rollback, checks.Finding{
-			Check: "rollback", Severity: checks.Info,
+		f := checks.Finding{
+			Check:    "rollback",
+			Severity: checks.Info,
 			Message:  "no down migration found; rollback not verified",
 			Evidence: "looked for " + strings.TrimSuffix(file, ".sql") + ".down.sql",
-		})
+		}
+		if r.requireRollback {
+			f.Severity = checks.Critical
+			f.Suggestion = "add the paired down migration so this change can be rolled back"
+		}
+		res.Rollback = append(res.Rollback, f)
 		return false
 	}
 	res.DownFile = down

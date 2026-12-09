@@ -90,19 +90,27 @@ func mssqlColumns(ctx context.Context, db *sql.DB, infos map[mssqlTableKey]*Tabl
 }
 
 func mssqlIndexes(ctx context.Context, db *sql.DB, infos map[mssqlTableKey]*TableInfo) error {
+	// Aggregate the column list in a subquery grouped only by integer keys:
+	// GROUP BY cannot be used on i.filter_definition (nvarchar(max)), and
+	// joining it into the aggregate query would also multiply rows.
 	rows, err := db.QueryContext(ctx, `
 		SELECT s.name, t.name, i.name,
 		       CASE WHEN i.is_unique = 1 THEN 'UNIQUE ' ELSE '' END + i.type_desc +
-		       ' (' + STRING_AGG(c.name, N',') WITHIN GROUP (ORDER BY ic.index_column_id) + ')' +
+		       ' (' + agg.cols + ')' +
 		       COALESCE(' WHERE ' + i.filter_definition, '')
 		FROM sys.indexes i
 		JOIN sys.tables t ON t.object_id = i.object_id
 		JOIN sys.schemas s ON s.schema_id = t.schema_id
-		JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
-		JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
+		JOIN (
+			SELECT ic.object_id, ic.index_id,
+			       STRING_AGG(c.name, N',') WITHIN GROUP (ORDER BY ic.index_column_id) AS cols
+			FROM sys.index_columns ic
+			JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
+			WHERE ic.is_included_column = 0
+			GROUP BY ic.object_id, ic.index_id
+		) agg ON agg.object_id = i.object_id AND agg.index_id = i.index_id
 		WHERE t.is_ms_shipped = 0 AND i.name IS NOT NULL AND i.is_hypothetical = 0
-		  AND s.name NOT IN ('sys', 'INFORMATION_SCHEMA')
-		GROUP BY s.name, t.name, i.name, i.is_unique, i.type_desc, i.filter_definition`)
+		  AND s.name NOT IN ('sys', 'INFORMATION_SCHEMA')`)
 	if err != nil {
 		return err
 	}

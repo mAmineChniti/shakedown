@@ -8,6 +8,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"io"
 	"net/url"
 	"strings"
 )
@@ -44,6 +45,11 @@ type Options struct {
 	// AllowRemoteScratch permits non-local DSN hosts. Never use this
 	// against anything resembling production.
 	AllowRemoteScratch bool
+
+	// Progress, when set, receives streamed `docker pull` progress before
+	// a scratch container is started. Nil discards pull output (the pull
+	// still happens and is waited on).
+	Progress io.Writer
 }
 
 // Engine owns the lifecycle of a disposable database.

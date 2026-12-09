@@ -38,19 +38,19 @@ func TestCorpus(t *testing.T) {
 	case "postgres":
 		defaultVersion = "16"
 		eng, err = postgres.New(context.Background(), engine.Options{
-			Engine: engine.Postgres, Version: envOr("SHAKEDOWN_VERSION", defaultVersion)})
+			Progress: os.Stderr, Engine: engine.Postgres, Version: envOr("SHAKEDOWN_VERSION", defaultVersion)})
 	case "mysql":
 		defaultVersion = "8.4"
 		eng, err = mysql.New(context.Background(), engine.Options{
-			Engine: engine.MySQL, Version: envOr("SHAKEDOWN_VERSION", defaultVersion)})
+			Progress: os.Stderr, Engine: engine.MySQL, Version: envOr("SHAKEDOWN_VERSION", defaultVersion)})
 	case "sqlite":
 		eng, err = sqlite.New(context.Background(), engine.Options{Engine: engine.SQLite})
 	case "mssql":
 		eng, err = mssql.New(context.Background(), engine.Options{
-			Engine: engine.MSSQL, Version: envOr("SHAKEDOWN_VERSION", "2022-latest")})
+			Progress: os.Stderr, Engine: engine.MSSQL, Version: envOr("SHAKEDOWN_VERSION", "2022-latest")})
 	case "oracle":
 		eng, err = oracle.New(context.Background(), engine.Options{
-			Engine: engine.Oracle, Version: envOr("SHAKEDOWN_VERSION", "23-slim-faststart")})
+			Progress: os.Stderr, Engine: engine.Oracle, Version: envOr("SHAKEDOWN_VERSION", "23-slim-faststart")})
 	default:
 		t.Fatalf("unknown SHAKEDOWN_ENGINE %q", name)
 	}
@@ -89,6 +89,9 @@ func TestCorpus(t *testing.T) {
 
 			up := filepath.Join(dir, "up.sql")
 			results, runErr := runner.New(eng).Run(ctx, []string{up})
+			if runErr != nil {
+				t.Logf("runner error: %v", runErr)
+			}
 			if len(results) == 0 {
 				t.Fatalf("no results (err=%v)", runErr)
 			}

@@ -69,6 +69,10 @@ func New(ctx context.Context, opts engine.Options) (*Engine, error) {
 	e.container = containerPrefix + hex.EncodeToString(suffix)
 
 	// MySQL needs a moment for initdb; the entrypoint creates MYSQL_DATABASE.
+	if err := engine.PullImage(ctx, image, opts.Progress); err != nil {
+		return nil, err
+	}
+
 	args := []string{
 		"run", "-d", "--name", e.container,
 		"-l", "shakedown=true",

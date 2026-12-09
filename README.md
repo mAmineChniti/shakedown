@@ -50,7 +50,13 @@ with migration/catalog evidence for engine-specific checks.
   before each migration and verifies after rollback that the same rows
   (values included, order aside) are back — a down migration that deletes
   and reinserts different values fails as critical. Missing down
-  migrations are reported as informational, not errors.
+  migrations are reported as informational, not errors — pass
+  `--require-rollback` to make them critical instead.
+- **Image pulls** — before starting a scratch container (and in
+  `shakedown init`), shakedown runs `docker pull` itself and streams
+  progress: per-layer percentages, an elapsed-time heartbeat while a
+  download is slow, and the total pull time when it finishes. It never
+  starts a container against a half-pulled image silently.
 
 ## Install
 
@@ -67,7 +73,7 @@ chmod +x shakedown_linux_amd64
 [Releases](https://github.com/mAmineChniti/shakedown/releases) and install:
 
 ```bash
-sudo dpkg -i shakedown_0.3.5_amd64.deb
+sudo dpkg -i shakedown_0.3.6_amd64.deb
 ```
 
 **Arch Linux (AUR)** — via `yay` (or any AUR helper):
@@ -141,6 +147,7 @@ The flags build the **starting state** the migrations run against:
 | `--min-severity` | `-m` | Lowest severity that fails the run: `info`, `warning` (default), `critical` |
 | `--no-interactive` | | Disable the interactive wizard (use flags only) |
 | `--checksum` | `-c` | Fingerprint table contents; verify values restored after rollback |
+| `--require-rollback` | | Missing down migration is critical instead of informational |
 
 So this command:
 

@@ -79,6 +79,62 @@ func TestWithoutChecksumValueDriftIsInvisible(t *testing.T) {
 	}
 }
 
+func TestRequireRollbackMakesMissingDownCritical(t *testing.T) {
+	results := runNoDownScenario(t, true)
+	found := false
+	for _, f := range results[0].Rollback {
+		if f.Check == "rollback" && f.Severity == checks.Critical {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected critical rollback finding with --require-rollback, got %v", results[0].Rollback)
+	}
+
+	results = runNoDownScenario(t, false)
+	for _, f := range results[0].Rollback {
+		if f.Check == "rollback" && f.Severity != checks.Info {
+			t.Fatalf("missing down migration should stay informational without --require-rollback, got %+v", f)
+		}
+	}
+}
+
+func runNoDownScenario(t *testing.T, requireRollback bool) []MigrationResult {
+	t.Helper()
+	ctx := context.Background()
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "scratch.db")
+
+	eng, err := sqlite.New(ctx, engine.Options{DSN: dbPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Teardown(ctx) }()
+
+	db, err := eng.Connect(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE items (val TEXT)`); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+
+	upPath := filepath.Join(dir, "001_change.sql")
+	if err := os.WriteFile(upPath, []byte(`INSERT INTO items VALUES ('x');`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	results, err := New(eng, WithRequireRollback(requireRollback)).Run(ctx, []string{upPath})
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if len(results) != 1 || results[0].Err != "" {
+		t.Fatalf("unexpected results: %+v", results)
+	}
+	return results
+}
+
 func rollbackMessages(results []MigrationResult) []string {
 	var msgs []string
 	for _, r := range results {

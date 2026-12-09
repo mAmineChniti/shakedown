@@ -67,6 +67,10 @@ func New(ctx context.Context, opts engine.Options) (*Engine, error) {
 	image := "postgres:" + version
 
 	// -p 127.0.0.1::5432 asks Docker for a random host port on loopback only.
+	if err := engine.PullImage(ctx, image, opts.Progress); err != nil {
+		return nil, err
+	}
+
 	args := []string{
 		"run", "-d", "--name", e.container,
 		"-l", "shakedown=true",

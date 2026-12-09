@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -34,7 +35,7 @@ import (
 )
 
 // Version is set at release time via -ldflags.
-var Version = "0.3.5"
+var Version = "0.3.6"
 
 func main() {
 	if len(os.Args) == 2 && (os.Args[1] == "--version" || os.Args[1] == "-version" || os.Args[1] == "version") {
@@ -64,8 +65,8 @@ func main() {
 
 // prepareEngines provisions (or validates) the scratch engine and loads
 // baseline/data/synthetic rows, returning the engine on success.
-func prepareEngines(ctx context.Context, dbEngine, version, dsn string, allowRemote bool, baseline, dataDump, statsFile string) (engine.Engine, error) {
-	eng, err := newEngine(ctx, dbEngine, version, dsn, allowRemote)
+func prepareEngines(ctx context.Context, dbEngine, version, dsn string, allowRemote bool, baseline, dataDump, statsFile string, progress io.Writer) (engine.Engine, error) {
+	eng, err := newEngine(ctx, dbEngine, version, dsn, allowRemote, progress)
 	if err != nil {
 		return nil, err
 	}
@@ -96,6 +97,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	minSev := fs.String("min-severity", "warning", "minimum finding severity that fails the run: info|warning|critical (-m)")
 	noInteractive := fs.Bool("no-interactive", false, "disable the interactive setup wizard (use flags only)")
 	checksum := fs.Bool("checksum", false, "verify table contents (not just row counts) are restored after rollback")
+	requireRollback := fs.Bool("require-rollback", false, "fail when a migration has no paired down migration")
 
 	if err := fs.Parse(expandShorthands(args)); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -145,7 +147,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	eng, err := prepareEngines(ctx, *dbEngine, *version, *dsn, *allowRemote, *baseline, *dataDump, *statsFile)
+	eng, err := prepareEngines(ctx, *dbEngine, *version, *dsn, *allowRemote, *baseline, *dataDump, *statsFile, stderr)
 	if err != nil {
 		writeCLIError(stderr, err)
 		return 2
@@ -158,14 +160,14 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}
 	}()
 
-	return executeMigrations(ctx, eng, files, *checksum, *format, threshold, stdout, stderr)
+	return executeMigrations(ctx, eng, files, *checksum, *requireRollback, *format, threshold, stdout, stderr)
 }
 
 // executeMigrations runs the rehearsal, renders the report, and maps the
 // outcome to the process exit code: 2 for tool errors, 1 for a failed
 // migration or findings at/above the severity threshold, else 0.
-func executeMigrations(ctx context.Context, eng engine.Engine, files []string, checksum bool, format string, threshold checks.Severity, stdout, stderr io.Writer) int {
-	r := runner.New(eng, runner.WithChecksum(checksum))
+func executeMigrations(ctx context.Context, eng engine.Engine, files []string, checksum, requireRollback bool, format string, threshold checks.Severity, stdout, stderr io.Writer) int {
+	r := runner.New(eng, runner.WithChecksum(checksum), runner.WithRequireRollback(requireRollback))
 	results, runErr := r.Run(ctx, files)
 
 	if err := report.Render(stdout, results, format); err != nil {
@@ -185,11 +187,12 @@ func executeMigrations(ctx context.Context, eng engine.Engine, files []string, c
 	return 0
 }
 
-func newEngine(ctx context.Context, name, version, dsn string, allowRemote bool) (engine.Engine, error) {
+func newEngine(ctx context.Context, name, version, dsn string, allowRemote bool, progress io.Writer) (engine.Engine, error) {
 	opts := engine.Options{
 		Version:            version,
 		DSN:                dsn,
 		AllowRemoteScratch: allowRemote,
+		Progress:           progress,
 	}
 	switch engine.Dialect(name) {
 	case engine.Postgres:
@@ -338,6 +341,7 @@ Flags:
   --no-interactive       disable the interactive setup wizard (use flags only)
   --checksum             verify table contents restored after rollback
                          (content hashes, not just row counts)
+  --require-rollback     fail when a migration has no paired down migration
 
 Examples:
   shakedown --version 16 --baseline schema.sql migrations/
@@ -460,7 +464,7 @@ func startingStateGroup(base, data, stats *string, validateBase, validateData, v
 		Description("Optional files; press tab to skip one.")
 }
 
-func reportGroup(format *string) *huh.Group {
+func reportGroup(format *string, checksum, requireRollback *bool) *huh.Group {
 	return huh.NewGroup(
 		huh.NewSelect[string]().
 			Title("Output format").
@@ -470,6 +474,14 @@ func reportGroup(format *string) *huh.Group {
 				huh.NewOption("Markdown", "markdown"),
 			).
 			Value(format),
+		huh.NewConfirm().
+			Title("Verify table contents after rollback (--checksum)?").
+			Description("Fingerprints every table before each migration; catches down migrations that restore different values. Slower on large databases.").
+			Value(checksum),
+		huh.NewConfirm().
+			Title("Require a down migration for every migration (--require-rollback)?").
+			Description("A missing down.sql becomes a critical finding instead of informational.").
+			Value(requireRollback),
 	).Title("Report").
 		Description("The rehearsal starts after this step.")
 }
@@ -488,6 +500,8 @@ func interactive(fs *flag.FlagSet, stderr io.Writer) ([]string, error) {
 	eng, ver := flagVal("engine"), flagVal("version")
 	base, data, stats := flagVal("baseline"), flagVal("data"), flagVal("stats")
 	format := flagVal("format")
+	checksum := flagVal("checksum") == "true"
+	requireRollback := flagVal("require-rollback") == "true"
 	var mig string
 
 	km := wizardKeyMap()
@@ -496,7 +510,7 @@ func interactive(fs *flag.FlagSet, stderr io.Writer) ([]string, error) {
 		engineVersionGroup(&eng, &ver),
 		migrationGroup(&mig, validateMigrationPath),
 		startingStateGroup(&base, &data, &stats, validateOptionalFile, validateOptionalFile, validateStatsPath),
-		reportGroup(&format),
+		reportGroup(&format, &checksum, &requireRollback),
 	).WithKeyMap(km).
 		WithOutput(stderr)
 
@@ -508,7 +522,7 @@ func interactive(fs *flag.FlagSet, stderr io.Writer) ([]string, error) {
 		return nil, fmt.Errorf("setup wizard: %w", err)
 	}
 
-	if err := applyWizardValues(fs, eng, ver, base, data, stats, format); err != nil {
+	if err := applyWizardValues(fs, eng, ver, base, data, stats, format, checksum, requireRollback); err != nil {
 		return nil, err
 	}
 	return []string{mig}, nil
@@ -562,7 +576,7 @@ func wizardKeyMap() *huh.KeyMap {
 	return km
 }
 
-func applyWizardValues(fs *flag.FlagSet, eng, ver, base, data, stats, format string) error {
+func applyWizardValues(fs *flag.FlagSet, eng, ver, base, data, stats, format string, checksum, requireRollback bool) error {
 	for _, flagValue := range []struct{ name, value string }{
 		{"engine", eng},
 		{"version", ver},
@@ -570,6 +584,8 @@ func applyWizardValues(fs *flag.FlagSet, eng, ver, base, data, stats, format str
 		{"data", data},
 		{"stats", stats},
 		{"format", format},
+		{"checksum", strconv.FormatBool(checksum)},
+		{"require-rollback", strconv.FormatBool(requireRollback)},
 	} {
 		if err := fs.Set(flagValue.name, flagValue.value); err != nil {
 			return fmt.Errorf("apply wizard value for --%s: %w", flagValue.name, err)
@@ -679,9 +695,8 @@ func initCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		writeCLIError(stderr, fmt.Errorf("unknown engine %q for init (supported container engines: postgres, mysql, mssql, oracle)", engineName))
 		return 2
 	}
-	out, err := exec.CommandContext(ctx, "docker", "pull", image).CombinedOutput()
-	if err != nil {
-		writeCLIError(stderr, fmt.Errorf("docker pull %s failed: %w\n%s", image, err, strings.TrimSpace(string(out))))
+	if err := engine.PullImage(ctx, image, stderr); err != nil {
+		writeCLIError(stderr, err)
 		return 2
 	}
 	_, _ = fmt.Fprintf(stdout, "shakedown: pulled %s\n", image)
