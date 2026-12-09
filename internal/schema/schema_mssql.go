@@ -95,9 +95,9 @@ func mssqlIndexes(ctx context.Context, db *sql.DB, infos map[mssqlTableKey]*Tabl
 	// joining it into the aggregate query would also multiply rows.
 	rows, err := db.QueryContext(ctx, `
 		SELECT s.name, t.name, i.name,
-		       CASE WHEN i.is_unique = 1 THEN 'UNIQUE ' ELSE '' END + i.type_desc +
-		       ' (' + agg.cols + ')' +
-		       COALESCE(' WHERE ' + i.filter_definition, '')
+		       CASE WHEN i.is_unique = 1 THEN 'UNIQUE ' ELSE '' END + i.type_desc COLLATE DATABASE_DEFAULT +
+		       ' (' + agg.cols COLLATE DATABASE_DEFAULT + ')' +
+		       COALESCE(' WHERE ' + i.filter_definition COLLATE DATABASE_DEFAULT, '')
 		FROM sys.indexes i
 		JOIN sys.tables t ON t.object_id = i.object_id
 		JOIN sys.schemas s ON s.schema_id = t.schema_id
@@ -158,9 +158,9 @@ func mssqlConstraints(ctx context.Context, db *sql.DB, infos map[mssqlTableKey]*
 
 	rows, err = db.QueryContext(ctx, `
 		SELECT s.name, t.name, f.name,
-		       'FOREIGN KEY (' + STRING_AGG(pc.name, N',') WITHIN GROUP (ORDER BY fkc.constraint_column_id) +
-		       ') REFERENCES ' + rs.name + '.' + rt.name + ' (' +
-		       STRING_AGG(rc.name, N',') WITHIN GROUP (ORDER BY fkc.constraint_column_id) + ')'
+		       'FOREIGN KEY (' + (STRING_AGG(pc.name, N',') WITHIN GROUP (ORDER BY fkc.constraint_column_id)) COLLATE DATABASE_DEFAULT +
+		       ') REFERENCES ' + rs.name COLLATE DATABASE_DEFAULT + '.' + rt.name COLLATE DATABASE_DEFAULT + ' (' +
+		       (STRING_AGG(rc.name, N',') WITHIN GROUP (ORDER BY fkc.constraint_column_id)) COLLATE DATABASE_DEFAULT + ')'
 		FROM sys.foreign_keys f
 		JOIN sys.tables t ON t.object_id = f.parent_object_id
 		JOIN sys.schemas s ON s.schema_id = t.schema_id
@@ -194,7 +194,7 @@ func mssqlConstraints(ctx context.Context, db *sql.DB, infos map[mssqlTableKey]*
 
 	rows, err = db.QueryContext(ctx, `
 		SELECT s.name, t.name, cc.name,
-		       'CHECK ' + cc.definition + CASE WHEN cc.is_disabled = 1 THEN ' DISABLED' ELSE '' END
+		       'CHECK ' + cc.definition COLLATE DATABASE_DEFAULT + CASE WHEN cc.is_disabled = 1 THEN ' DISABLED' ELSE '' END
 		FROM sys.check_constraints cc
 		JOIN sys.tables t ON t.object_id = cc.parent_object_id
 		JOIN sys.schemas s ON s.schema_id = t.schema_id
