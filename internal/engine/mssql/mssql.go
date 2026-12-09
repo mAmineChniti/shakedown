@@ -56,7 +56,7 @@ func New(ctx context.Context, opts engine.Options) (*Engine, error) {
 	image := "mcr.microsoft.com/mssql/server:" + version
 
 	if _, err := exec.LookPath("docker"); err != nil {
-		return nil, fmt.Errorf("docker not found in PATH: %w", err)
+		return nil, fmt.Errorf("docker not found in PATH: %w; fix: install Docker Desktop or start the Docker daemon, then retry", err)
 	}
 
 	suffix := make([]byte, 4)

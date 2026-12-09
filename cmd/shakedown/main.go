@@ -33,12 +33,16 @@ import (
 )
 
 // Version is set at release time via -ldflags.
-var Version = "0.3.1"
+var Version = "0.3.2"
 
 func main() {
 	if len(os.Args) == 2 && (os.Args[1] == "--version" || os.Args[1] == "-version" || os.Args[1] == "version") {
 		fmt.Println("shakedown", Version)
 		return
+	}
+	if len(os.Args) > 2 && os.Args[1] == "init" {
+		exitCode := initCmd(os.Args[2:], os.Stdout, os.Stderr)
+		os.Exit(exitCode)
 	}
 	if len(os.Args) == 2 && (os.Args[1] == "cleanup" || os.Args[1] == "--cleanup") {
 		exitCode := cleanupDocker(context.Background(), os.Stdout, os.Stderr, false)
@@ -93,7 +97,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 
 	threshold, ok := parseSeverity(*minSev)
 	if !ok {
-		_, _ = fmt.Fprintf(stderr, "shakedown: invalid --min-severity %q\n", *minSev)
+		_, _ = fmt.Fprintf(stderr, "shakedown: invalid --min-severity %q (valid: info, warning, critical)\n", *minSev)
 		return 2
 	}
 
@@ -474,5 +478,60 @@ func cleanupDocker(ctx context.Context, stdout, stderr io.Writer, dryRun bool) i
 		return 2
 	}
 	_, _ = fmt.Fprintf(stdout, "removed %d leftover shakedown container(s)\n", len(ids))
+	return 0
+}
+
+// initImage maps an engine name plus version to a container image tag.
+// Returns "" for engines that do not use a container image.
+func initImage(engineName, version string) string {
+	switch engineName {
+	case "postgres":
+		return "postgres:" + version
+	case "mysql":
+		if strings.HasPrefix(version, "mariadb") {
+			v := strings.TrimPrefix(strings.TrimPrefix(version, "mariadb"), ":")
+			if v == "" {
+				v = "11"
+			}
+			return "mariadb:" + v
+		}
+		if strings.HasPrefix(version, "mysql") {
+			v := strings.TrimPrefix(strings.TrimPrefix(version, "mysql"), ":")
+			if v == "" {
+				v = "8.4"
+			}
+			return "mysql:" + v
+		}
+		return "mysql:" + version
+	case "mssql":
+		return "mcr.microsoft.com/mssql/server:" + version
+	case "oracle":
+		return "gvenzl/oracle-free:" + version
+	case "sqlite":
+		return ""
+	default:
+		return ""
+	}
+}
+
+// initCmd implements the `shakedown init <engine> <version>` command: it
+// pulls the requested container image without provisioning a database.
+func initCmd(args []string, stdout, stderr io.Writer) int {
+	if len(args) < 2 {
+		_, _ = fmt.Fprintf(stderr, "shakedown: usage: shakedown init <engine> <version> (e.g. shakedown init postgres 16)\n")
+		return 2
+	}
+	engineName, version := args[0], args[1]
+	image := initImage(engineName, version)
+	if image == "" {
+		_, _ = fmt.Fprintf(stderr, "shakedown: init: engine %q does not use a container image (supported: postgres, mysql, sqlite, mssql, oracle)\n", engineName)
+		return 2
+	}
+	out, err := exec.CommandContext(context.Background(), "docker", "pull", image).CombinedOutput()
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "shakedown: init: docker pull %s failed: %v\n%s\nFix: check the Docker daemon, then run: docker pull %s\n", image, err, out, image)
+		return 2
+	}
+	_, _ = fmt.Fprintf(stdout, "shakedown: pulled %s\n", image)
 	return 0
 }
