@@ -3,11 +3,26 @@
     "file": "migrations/001_add_age.sql",
     "duration": 123000000,
     "rows_affected": 50000,
+    "statements": [
+      {
+        "index": 1,
+        "preview": "ALTER TABLE users ADD COLUMN age int",
+        "rows_affected": 0,
+        "duration": 1000000
+      },
+      {
+        "index": 2,
+        "preview": "UPDATE users SET age = age + 1 WHERE age IS NOT NULL",
+        "rows_affected": 50000,
+        "duration": 122000000
+      }
+    ],
     "locks": [
       {
         "relation": "users",
         "mode": "AccessExclusiveLock",
-        "granted": true
+        "granted": true,
+        "wait_seconds": 0.42
       }
     ],
     "findings": [
@@ -16,7 +31,8 @@
         "severity": "warning",
         "message": "CREATE INDEX idx_users_age takes a SHARE lock that blocks writes",
         "evidence": "no CONCURRENTLY in statement",
-        "suggestion": "use CREATE INDEX CONCURRENTLY"
+        "suggestion": "use CREATE INDEX CONCURRENTLY",
+        "statement": 2
       }
     ],
     "down_file": "migrations/001_add_age.down.sql",

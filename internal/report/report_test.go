@@ -17,12 +17,16 @@ func sampleResults() []runner.MigrationResult {
 			File:         "migrations/001_add_age.sql",
 			Duration:     123 * time.Millisecond,
 			RowsAffected: 50000,
+			Statements: []runner.StatementResult{
+				{Index: 1, Preview: "ALTER TABLE users ADD COLUMN age int", RowsAffected: 0, Duration: time.Millisecond},
+				{Index: 2, Preview: "UPDATE users SET age = age + 1 WHERE age IS NOT NULL", RowsAffected: 50000, Duration: 122 * time.Millisecond},
+			},
 			Locks: []runner.LockObservation{
-				{Relation: "users", Mode: "AccessExclusiveLock", Granted: true},
+				{Relation: "users", Mode: "AccessExclusiveLock", Granted: true, WaitSeconds: 0.42},
 			},
 			Findings: []checks.Finding{
 				{
-					Check: "data-safety", Severity: checks.Warning,
+					Check: "data-safety", Severity: checks.Warning, Statement: 2,
 					Message:    "CREATE INDEX idx_users_age takes a SHARE lock that blocks writes",
 					Evidence:   "no CONCURRENTLY in statement",
 					Suggestion: "use CREATE INDEX CONCURRENTLY",

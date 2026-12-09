@@ -28,7 +28,41 @@ func snapshotMSSQL(ctx context.Context, db *sql.DB) (map[string]TableInfo, error
 	if err := mssqlConstraints(ctx, db, infos); err != nil {
 		return nil, err
 	}
+	if err := mssqlStorageTokens(ctx, db, infos); err != nil {
+		return nil, err
+	}
 	return mssqlRowCounts(ctx, db, infos)
+}
+
+// mssqlStorageTokens fingerprints each table's heap/clustered allocation
+// units. Rebuilding the heap or clustered index reallocates them, while
+// ordinary inserts and nonclustered index DDL leave them untouched.
+func mssqlStorageTokens(ctx context.Context, db *sql.DB, infos map[mssqlTableKey]*TableInfo) error {
+	rows, err := db.QueryContext(ctx, `
+		SELECT s.name, t.name,
+		       STRING_AGG(CAST(au.allocation_unit_id AS varchar(20)), ',')
+		         WITHIN GROUP (ORDER BY au.allocation_unit_id)
+		FROM sys.tables t
+		JOIN sys.schemas s ON s.schema_id = t.schema_id
+		JOIN sys.partitions p ON p.object_id = t.object_id AND p.index_id IN (0, 1)
+		JOIN sys.allocation_units au ON au.container_id = p.partition_id
+		WHERE t.is_ms_shipped = 0
+		  AND s.name NOT IN ('sys', 'INFORMATION_SCHEMA')
+		GROUP BY s.name, t.name`)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var schemaName, tableName, token string
+		if err := rows.Scan(&schemaName, &tableName, &token); err != nil {
+			return err
+		}
+		if info, ok := infos[mssqlTableKey{schemaName, tableName}]; ok {
+			info.RewriteToken = "alloc:" + token
+		}
+	}
+	return rows.Err()
 }
 
 func mssqlTables(ctx context.Context, db *sql.DB) (map[mssqlTableKey]*TableInfo, error) {

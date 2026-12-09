@@ -132,6 +132,9 @@ func (e *Engine) setupUser(ctx context.Context) error {
 			}
 		}
 	}
+	// Best effort: catalog role so the lock sampler can read v$lock.
+	// Failure only means no lock sampling, never a failed rehearsal.
+	_, _ = db.ExecContext(ctx, fmt.Sprintf("GRANT SELECT_CATALOG_ROLE TO %s", scratchUser))
 	return nil
 }
 

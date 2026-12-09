@@ -7,10 +7,11 @@ import (
 	"github.com/mAmineChniti/shakedown/internal/schema"
 )
 
-// RewriteCheck detects tables whose relfilenode changed during the
-// migration — Postgres's definitive signal that the table was rewritten.
-// Postgres-only; other dialects report rewrite risk via the data-safety
-// pre-check instead.
+// RewriteCheck detects tables whose storage identity changed during the
+// migration — the dialect's definitive-ish signal that the table was
+// rewritten/rebuilt (Postgres relfilenode, SQLite rootpage, SQL Server
+// allocation units, MySQL tablespace id, Oracle segment id). Tables with
+// no storage token are skipped.
 type RewriteCheck struct{}
 
 func (RewriteCheck) Name() string { return "table-rewrite" }
@@ -22,18 +23,30 @@ func (RewriteCheck) Analyze(_ context.Context, _ Session, before, after map[stri
 		if !ok {
 			continue // table dropped; handled elsewhere
 		}
-		if a.RelFileNode != b.RelFileNode {
-			out = append(out, Finding{
-				Check:    "table-rewrite",
-				Severity: Warning,
-				Message:  fmt.Sprintf("table %s was rewritten (relfilenode %d -> %d)", key, b.RelFileNode, a.RelFileNode),
-				Evidence: fmt.Sprintf("relfilenode changed: %d -> %d", b.RelFileNode, a.RelFileNode),
-				Suggestion: "rewrites hold ACCESS EXCLUSIVE locks for the full duration; " +
-					"on large tables prefer expand/contract migrations or pg_repack",
-			})
+		bTok, aTok := storageToken(b), storageToken(a)
+		if bTok == "" || aTok == "" || bTok == aTok {
+			continue
 		}
+		out = append(out, Finding{
+			Check:    "table-rewrite",
+			Severity: Warning,
+			Message:  fmt.Sprintf("table %s was rebuilt/rewritten (storage %s -> %s)", key, bTok, aTok),
+			Evidence: fmt.Sprintf("storage identity changed: %s -> %s", bTok, aTok),
+			Suggestion: "rewrites can hold blocking locks for the full duration on some engines; " +
+				"on large tables prefer expand/contract migrations or online schema-change tooling",
+		})
 	}
 	return out
+}
+
+func storageToken(t schema.TableInfo) string {
+	if t.RewriteToken != "" {
+		return t.RewriteToken
+	}
+	if t.RelFileNode != 0 {
+		return fmt.Sprintf("relfilenode:%d", t.RelFileNode)
+	}
+	return ""
 }
 
 // RowCountCheck reports tables whose row counts changed, so reviewers can

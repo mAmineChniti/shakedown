@@ -97,12 +97,29 @@ func renderText(w io.Writer, results []runner.MigrationResult, color bool) error
 			paint(cBold, r.File, color), status,
 			paint(cDim, fmt.Sprintf("(%s, %d rows affected, %d lock observations)",
 				r.Duration.Round(1e6), r.RowsAffected, len(r.Locks)), color))
+		if len(r.Statements) > 1 {
+			for _, s := range r.Statements {
+				line := fmt.Sprintf("    stmt %d: %d rows (%s) %s", s.Index, s.RowsAffected, s.Duration.Round(1e6), s.Preview)
+				if s.Err != "" {
+					line += " FAILED: " + s.Err
+				}
+				_, _ = fmt.Fprintln(w, paint(cDim, line, color))
+			}
+		}
 		for _, l := range r.Locks {
-			_, _ = fmt.Fprintf(w, "    %s %s on %s (granted=%v)\n",
-				paint(cDim, "lock:", color), l.Mode, l.Relation, l.Granted)
+			waited := ""
+			if l.WaitSeconds > 0 {
+				waited = fmt.Sprintf(" (waited %.2fs)", l.WaitSeconds)
+			}
+			_, _ = fmt.Fprintf(w, "    %s %s on %s (granted=%v)%s\n",
+				paint(cDim, "lock:", color), l.Mode, l.Relation, l.Granted, waited)
 		}
 		for _, f := range r.Findings {
-			_, _ = fmt.Fprintf(w, "    [%s] %s", sevColor(f.Severity, color), f.Message)
+			stmt := ""
+			if f.Statement > 0 {
+				stmt = fmt.Sprintf(" stmt %d", f.Statement)
+			}
+			_, _ = fmt.Fprintf(w, "    [%s%s] %s", sevColor(f.Severity, color), paint(cDim, stmt, color), f.Message)
 			if f.Evidence != "" {
 				_, _ = fmt.Fprintf(w, " %s %s", paint(cDim, "—", color), paint(cDim, f.Evidence, color))
 			}
@@ -153,14 +170,27 @@ func renderMarkdown(w io.Writer, results []runner.MigrationResult) error {
 	for _, r := range results {
 		var lines []string
 		for _, f := range r.Findings {
-			lines = append(lines, fmt.Sprintf("- %s **%s**: %s%s",
-				sevIcon(f.Severity), f.Severity, f.Message, evSuffix(f)))
+			lines = append(lines, fmt.Sprintf("- %s **%s**: %s%s%s",
+				sevIcon(f.Severity), f.Severity, f.Message, stmtSuffix(f), evSuffix(f)))
 			if f.Suggestion != "" {
 				lines = append(lines, fmt.Sprintf("  - Suggestion: %s", f.Suggestion))
 			}
 		}
+		if len(r.Statements) > 1 {
+			for _, s := range r.Statements {
+				line := fmt.Sprintf("- statement %d: %d rows (`%s`)", s.Index, s.RowsAffected, s.Preview)
+				if s.Err != "" {
+					line += " **FAILED**: " + s.Err
+				}
+				lines = append(lines, line)
+			}
+		}
 		for _, l := range r.Locks {
-			lines = append(lines, fmt.Sprintf("- lock observed: `%s` on `%s`", l.Mode, l.Relation))
+			waited := ""
+			if l.WaitSeconds > 0 {
+				waited = fmt.Sprintf(" (waited %.2fs)", l.WaitSeconds)
+			}
+			lines = append(lines, fmt.Sprintf("- lock observed: `%s` on `%s`%s", l.Mode, l.Relation, waited))
 		}
 		for _, f := range r.Rollback {
 			lines = append(lines, fmt.Sprintf("- %s **rollback/%s**: %s%s",
@@ -183,6 +213,13 @@ func evSuffix(f checks.Finding) string {
 		return ""
 	}
 	return " (" + f.Evidence + ")"
+}
+
+func stmtSuffix(f checks.Finding) string {
+	if f.Statement <= 0 {
+		return ""
+	}
+	return fmt.Sprintf(" (statement %d)", f.Statement)
 }
 
 // SummaryLine is used by callers that want a one-line verdict.

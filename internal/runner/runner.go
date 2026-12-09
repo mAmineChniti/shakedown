@@ -26,6 +26,22 @@ type LockObservation struct {
 	Relation string `json:"relation"`
 	Mode     string `json:"mode"`
 	Granted  bool   `json:"granted"`
+
+	// WaitSeconds is how long this lock was observed in its waiting
+	// (ungranted) state, when measurable. For SQLite's write-lock probe
+	// it is how long the migration session held the database write lock.
+	WaitSeconds float64 `json:"wait_seconds,omitempty"`
+}
+
+// StatementResult records what happened for one statement within a
+// migration file, so multi-statement files get per-statement attribution
+// instead of only a summed total.
+type StatementResult struct {
+	Index        int           `json:"index"` // 1-based
+	Preview      string        `json:"preview"`
+	RowsAffected int64         `json:"rows_affected"`
+	Duration     time.Duration `json:"duration"`
+	Err          string        `json:"error,omitempty"`
 }
 
 // MigrationResult records what was observed for a single migration file.
@@ -34,6 +50,7 @@ type MigrationResult struct {
 	Duration     time.Duration     `json:"duration"`
 	Err          string            `json:"error,omitempty"`
 	RowsAffected int64             `json:"rows_affected"`
+	Statements   []StatementResult `json:"statements,omitempty"`
 	Locks        []LockObservation `json:"locks,omitempty"`
 	Findings     []checks.Finding  `json:"findings,omitempty"`
 
@@ -315,6 +332,15 @@ func (r *Runner) compareRollbackState(before, after map[string]schema.TableInfo,
 		})
 	}
 
+	if !r.checksum && len(rowDiffs) == 0 && len(before) > 0 {
+		res.Rollback = append(res.Rollback, checks.Finding{
+			Check: "rollback-data", Severity: checks.Info,
+			Message:    "row counts restored after rollback (row values not verified)",
+			Evidence:   "equal row counts do not prove the original values came back",
+			Suggestion: "pass --checksum to fingerprint table contents and verify values, not just counts",
+		})
+	}
+
 	if r.checksum && len(beforeFP) > 0 {
 		diffs := schema.DiffFingerprints(beforeFP, afterFP)
 		if len(diffs) > 0 {
@@ -386,9 +412,18 @@ func (r *Runner) runOne(ctx context.Context, db, samplerDB *sql.DB, migID int64,
 	// to a single connection (SetMaxOpenConns(1) above).
 	start := time.Now()
 	var affected int64
-	for _, stmt := range statements {
+	for i, stmt := range statements {
+		stmtStart := time.Now()
 		n, err := execOne(ctx, db, stmt)
+		sr := StatementResult{
+			Index:        i + 1,
+			Preview:      statementPreview(stmt),
+			RowsAffected: n,
+			Duration:     time.Since(stmtStart),
+		}
 		if err != nil {
+			sr.Err = err.Error()
+			res.Statements = append(res.Statements, sr)
 			res.Duration = time.Since(start)
 			close(stop)
 			wg.Wait()
@@ -397,6 +432,7 @@ func (r *Runner) runOne(ctx context.Context, db, samplerDB *sql.DB, migID int64,
 			return res
 		}
 		affected += n
+		res.Statements = append(res.Statements, sr)
 	}
 	res.Duration = time.Since(start)
 	close(stop)
@@ -416,6 +452,16 @@ func (r *Runner) postChecks(ctx context.Context, db *sql.DB, before map[string]s
 	for _, post := range r.post {
 		res.Findings = append(res.Findings, post.Analyze(ctx, sess, before, after)...)
 	}
+}
+
+// statementPreview renders a one-line, length-capped view of a statement
+// for per-statement attribution in reports.
+func statementPreview(stmt string) string {
+	p := checks.Normalize(stmt)
+	if len(p) > 80 {
+		p = p[:77] + "..."
+	}
+	return p
 }
 
 // execStatements runs each statement and returns the summed rows affected.
@@ -481,16 +527,18 @@ func verifyServerDialect(ctx context.Context, db *sql.DB, d engine.Dialect) erro
 
 // backendID returns the identifier the lock sampler filters on:
 // pg_backend_pid() for Postgres, CONNECTION_ID() for MySQL, @@SPID for
-// SQL Server. SQLite and Oracle have no usable lock catalog, so they
-// return 0 (unused).
+// SQL Server, SYS_CONTEXT SID for Oracle. SQLite has no session id (its
+// sampler probes the file lock instead), so it returns 0 (unused).
 func backendID(ctx context.Context, db *sql.DB, d engine.Dialect) (int64, error) {
 	var id int64
 	var q string
 	switch d {
 	case engine.MySQL:
 		q = "SELECT CONNECTION_ID()"
-	case engine.SQLite, engine.Oracle:
+	case engine.SQLite:
 		return 0, nil
+	case engine.Oracle:
+		q = "SELECT CAST(SYS_CONTEXT('USERENV', 'SID') AS NUMBER) FROM DUAL"
 	case engine.MSSQL:
 		q = "SELECT @@SPID"
 	default:
@@ -500,67 +548,208 @@ func backendID(ctx context.Context, db *sql.DB, d engine.Dialect) (int64, error)
 	return id, err
 }
 
+// lockSampleInterval is how often the sampler polls the lock catalog.
+// The first sample runs immediately and a final sweep runs when the
+// migration finishes, so brief locks are missed less often than with a
+// plain fixed ticker.
+const lockSampleInterval = 10 * time.Millisecond
+
 // sampleLocks polls the engine's lock catalog while a migration executes,
-// recording distinct (relation, mode) pairs.
+// recording distinct (relation, mode) pairs and how long ungranted locks
+// waited. SQLite has no lock catalog; it is probed via BEGIN IMMEDIATE.
 func (r *Runner) sampleLocks(ctx context.Context, db *sql.DB, migID int64, stop <-chan struct{}, mu *sync.Mutex, seen map[string]bool, res *MigrationResult) {
-	if r.dialect == engine.SQLite || r.dialect == engine.Oracle {
-		return // no portable lock catalog; nothing to sample
+	if r.dialect == engine.SQLite {
+		r.sampleSQLiteLocks(ctx, db, stop, mu, seen, res)
+		return
 	}
-	// Sampling is inherently racy: statements faster than the interval can
-	// be missed, which the report acknowledges.
-	ticker := time.NewTicker(20 * time.Millisecond)
+	tracker := &lockTracker{mu: mu, seen: seen, res: res, firstWait: map[string]time.Time{}, index: map[string]int{}}
+
+	sampleOnce := func() {
+		rows, err := r.queryLocks(ctx, db, migID)
+		if err != nil {
+			return
+		}
+		defer func() { _ = rows.Close() }()
+		for rows.Next() {
+			var rel, mode string
+			var granted bool
+			var waitHint float64
+			if err := rows.Scan(&rel, &mode, &granted, &waitHint); err != nil {
+				continue
+			}
+			tracker.record(rel, mode, granted, waitHint)
+		}
+	}
+
+	sampleOnce()
+	ticker := time.NewTicker(lockSampleInterval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-stop:
+			sampleOnce()
+			tracker.finalizeWaits()
+			return
+		case <-ctx.Done():
+			tracker.finalizeWaits()
+			return
+		case <-ticker.C:
+			sampleOnce()
+		}
+	}
+}
+
+// queryLocks returns the current locks held/waited by the migration
+// session: (relation, mode, granted, wait_seconds_hint).
+func (r *Runner) queryLocks(ctx context.Context, db *sql.DB, migID int64) (*sql.Rows, error) {
+	switch r.dialect {
+	case engine.MSSQL:
+		return db.QueryContext(ctx, `
+			SELECT COALESCE(OBJECT_NAME(resource_associated_entity_id), request_mode),
+			       request_mode, request_status = 'GRANT', 0
+			FROM sys.dm_tran_locks
+			WHERE request_session_id = ?
+			  AND resource_type IN ('OBJECT', 'KEY', 'PAGE', 'RID', 'HOBT')`, migID)
+	case engine.MySQL:
+		return db.QueryContext(ctx, `
+			SELECT COALESCE(ml.OBJECT_NAME, ml.LOCK_TYPE), ml.LOCK_TYPE, ml.LOCK_STATUS = 'GRANTED', 0
+			FROM performance_schema.metadata_locks ml
+			JOIN performance_schema.threads t ON t.THREAD_ID = ml.THREAD_ID
+			WHERE t.PROCESSLIST_ID = ?
+			  AND ml.OBJECT_TYPE IN ('TABLE', 'TABLESPACE')`, migID)
+	case engine.Oracle:
+		return db.QueryContext(ctx, `
+			SELECT COALESCE(obj.object_name, l.type),
+			       CASE GREATEST(NVL(l.lmode, 0), NVL(l.request, 0))
+			         WHEN 1 THEN 'NULL'
+			         WHEN 2 THEN 'ROW SHARE'
+			         WHEN 3 THEN 'ROW EXCLUSIVE'
+			         WHEN 4 THEN 'SHARE'
+			         WHEN 5 THEN 'SHARE ROW EXCLUSIVE'
+			         WHEN 6 THEN 'EXCLUSIVE'
+			         ELSE 'UNKNOWN(' || GREATEST(NVL(l.lmode, 0), NVL(l.request, 0)) || ')'
+			       END,
+			       l.request = 0,
+			       CASE WHEN l.request > 0 THEN NVL(l.ctime, 0) ELSE 0 END
+			FROM v$lock l
+			LEFT JOIN all_objects obj ON obj.object_id = l.id1 AND l.type = 'TM'
+			WHERE l.sid = ?
+			  AND l.type IN ('TM', 'TX')`, migID)
+	default:
+		return db.QueryContext(ctx, `
+			SELECT COALESCE(c.relname, l.locktype), l.mode, l.granted, 0
+			FROM pg_locks l
+			LEFT JOIN pg_class c ON c.oid = l.relation
+			WHERE l.pid = $1
+			  AND l.locktype IN ('relation', 'extend', 'page', 'tuple', 'object')
+			  AND l.mode <> 'AccessShareLock'`, migID)
+	}
+}
+
+// lockTracker deduplicates observations and measures ungranted-lock wait
+// times across samples.
+type lockTracker struct {
+	mu        *sync.Mutex
+	seen      map[string]bool
+	res       *MigrationResult
+	firstWait map[string]time.Time
+	index     map[string]int
+}
+
+func (t *lockTracker) record(rel, mode string, granted bool, waitHint float64) {
+	key := rel + "|" + mode
+	now := time.Now()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !t.seen[key] {
+		t.seen[key] = true
+		t.index[key] = len(t.res.Locks)
+		t.res.Locks = append(t.res.Locks, LockObservation{Relation: rel, Mode: mode, Granted: granted})
+	}
+	idx := t.index[key]
+	if !granted {
+		if _, ok := t.firstWait[key]; !ok {
+			t.firstWait[key] = now
+		}
+	} else if first, ok := t.firstWait[key]; ok {
+		t.res.Locks[idx].WaitSeconds = now.Sub(first).Seconds()
+		delete(t.firstWait, key)
+	}
+	if waitHint > t.res.Locks[idx].WaitSeconds {
+		t.res.Locks[idx].WaitSeconds = waitHint
+	}
+}
+
+func (t *lockTracker) finalizeWaits() {
+	now := time.Now()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for key, first := range t.firstWait {
+		if idx, ok := t.index[key]; ok {
+			if waited := now.Sub(first).Seconds(); waited > t.res.Locks[idx].WaitSeconds {
+				t.res.Locks[idx].WaitSeconds = waited
+			}
+		}
+	}
+}
+
+// sampleSQLiteLocks probes SQLite's database write lock: a non-blocking
+// BEGIN IMMEDIATE on the sampler connection fails with SQLITE_BUSY exactly
+// while the migration connection holds the RESERVED/write lock. The probe
+// transaction is rolled back immediately, so it never blocks the migration
+// beyond a busy-timeout wait of microseconds.
+func (r *Runner) sampleSQLiteLocks(ctx context.Context, db *sql.DB, stop <-chan struct{}, mu *sync.Mutex, seen map[string]bool, res *MigrationResult) {
+	_, _ = db.ExecContext(ctx, "PRAGMA busy_timeout = 0")
+	const key = "main|WRITE LOCK"
+	var heldSince time.Time
+	var heldIdx = -1
+
+	probe := func() {
+		_, err := db.ExecContext(ctx, "BEGIN IMMEDIATE")
+		if err != nil {
+			if !strings.Contains(strings.ToLower(err.Error()), "busy") &&
+				!strings.Contains(strings.ToLower(err.Error()), "locked") {
+				return
+			}
+			now := time.Now()
+			mu.Lock()
+			defer mu.Unlock()
+			if !seen[key] {
+				seen[key] = true
+				heldIdx = len(res.Locks)
+				res.Locks = append(res.Locks, LockObservation{
+					Relation: "main (database)", Mode: "WRITE LOCK (probed)", Granted: true,
+				})
+				heldSince = now
+			}
+			return
+		}
+		_, _ = db.ExecContext(ctx, "ROLLBACK")
+		if heldIdx >= 0 && !heldSince.IsZero() {
+			mu.Lock()
+			res.Locks[heldIdx].WaitSeconds = time.Since(heldSince).Seconds()
+			heldSince = time.Time{}
+			mu.Unlock()
+		}
+	}
+
+	probe()
+	ticker := time.NewTicker(lockSampleInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stop:
+			probe()
+			if heldIdx >= 0 && !heldSince.IsZero() {
+				mu.Lock()
+				res.Locks[heldIdx].WaitSeconds = time.Since(heldSince).Seconds()
+				mu.Unlock()
+			}
 			return
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			probe()
 		}
-		var rows *sql.Rows
-		var err error
-		switch r.dialect {
-		case engine.MSSQL:
-			rows, err = db.QueryContext(ctx, `
-				SELECT COALESCE(OBJECT_NAME(resource_associated_entity_id), request_mode),
-				       request_mode, request_status = 'GRANT'
-				FROM sys.dm_tran_locks
-				WHERE request_session_id = ?
-				  AND resource_type IN ('OBJECT', 'KEY', 'PAGE', 'RID', 'HOBT')`, migID)
-		case engine.MySQL:
-			rows, err = db.QueryContext(ctx, `
-				SELECT COALESCE(ml.OBJECT_NAME, ml.LOCK_TYPE), ml.LOCK_TYPE, ml.LOCK_STATUS = 'GRANTED'
-				FROM performance_schema.metadata_locks ml
-				JOIN performance_schema.threads t ON t.THREAD_ID = ml.THREAD_ID
-				WHERE t.PROCESSLIST_ID = ?
-				  AND ml.OBJECT_TYPE IN ('TABLE', 'TABLESPACE')`, migID)
-		default:
-			rows, err = db.QueryContext(ctx, `
-				SELECT COALESCE(c.relname, l.locktype), l.mode, l.granted
-				FROM pg_locks l
-				LEFT JOIN pg_class c ON c.oid = l.relation
-				WHERE l.pid = $1
-				  AND l.locktype IN ('relation', 'extend', 'page', 'tuple', 'object')
-				  AND l.mode <> 'AccessShareLock'`, migID)
-		}
-		if err != nil {
-			continue
-		}
-		for rows.Next() {
-			var rel, mode string
-			var granted bool
-			if err := rows.Scan(&rel, &mode, &granted); err != nil {
-				continue
-			}
-			key := rel + "|" + mode
-			mu.Lock()
-			if !seen[key] {
-				seen[key] = true
-				res.Locks = append(res.Locks, LockObservation{Relation: rel, Mode: mode, Granted: granted})
-			}
-			mu.Unlock()
-		}
-		_ = rows.Close()
 	}
 }

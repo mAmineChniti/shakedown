@@ -54,7 +54,8 @@ func postgresTables(ctx context.Context, db *sql.DB) (map[postgresTableKey]*Tabl
 		}
 		infos[key] = &TableInfo{
 			Name: key.name, Schema: key.schema, RelFileNode: relfilenode,
-			Columns: map[string]string{}, Indexes: map[string]string{},
+			RewriteToken: fmt.Sprintf("relfilenode:%d", relfilenode),
+			Columns:      map[string]string{}, Indexes: map[string]string{},
 			Constraints: map[string]string{},
 		}
 	}

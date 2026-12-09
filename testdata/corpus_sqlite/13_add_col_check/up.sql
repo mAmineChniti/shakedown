@@ -1,0 +1,1 @@
+ALTER TABLE users ADD COLUMN lvl INTEGER CHECK (age >= 0);

@@ -20,27 +20,44 @@ with migration/catalog evidence for engine-specific checks.
 | Engine | Versions | Scratch provisioning | Lock observation | Rewrite detection |
 |---|---|---|---|---|
 | PostgreSQL | 14+ (`--version 16`, `latest`, …) | Docker `postgres:X` or DSN | `pg_locks` sampling | `relfilenode` diff |
-| MySQL / MariaDB | MySQL 8.x; MariaDB 10.x/11.x (`8.4`, `mariadb:11.4`) | Docker `mysql:X`/`mariadb:X` or DSN | `performance_schema.metadata_locks` | `ALGORITHM=` analysis |
-| SQLite | any | temp file (no Docker) | — | — |
-| SQL Server | 2019/2022 (`2022-latest`) | Docker `mssql/server:X` or DSN | `sys.dm_tran_locks` | — |
-| Oracle | 23c (`23-slim-faststart`) | Docker `oracle-free:X` or DSN | — | — |
+| MySQL / MariaDB | MySQL 8.x; MariaDB 10.x/11.x (`8.4`, `mariadb:11.4`) | Docker `mysql:X`/`mariadb:X` or DSN | `performance_schema.metadata_locks` | tablespace id + `ALGORITHM=` |
+| SQLite | any | temp file (no Docker) | write-lock probe | `rootpage` diff |
+| SQL Server | 2019/2022 (`2022-latest`) | Docker `mssql/server:X` or DSN | `sys.dm_tran_locks` | allocation-unit diff |
+| Oracle | 23c (`23-slim-faststart`) | Docker `oracle-free:X` or DSN | `v$lock` sampling | segment-id diff |
 
 ## What it checks
 
 - **Lock exposure** — samples the engine's lock catalog while each
-  migration executes and reports the lock modes observed. Very brief locks
-  can fall between samples.
-- **Table rewrites** — Postgres: a changed `relfilenode` is proof of a
-  rewrite. MySQL: `ALGORITHM=COPY`/`INPLACE`/`INSTANT` clauses are analyzed
-  and reported.
-- **Data safety** — for supported, recognized DDL, live `count(*)` probes run
-  before execution to flag values discarded by `DROP COLUMN`, rows that
-  violate supported `NOT NULL`/`UNIQUE`/`CHECK`/foreign-key changes, values
-  that cannot survive a narrowed type, and rows destroyed by `DROP`/`TRUNCATE`.
-  This is not a general SQL parser; see limitations below.
-- **Analysis coverage** — informational findings call out detected `EXEC`,
-  `EXECUTE`, `PREPARE`, or `sp_executesql` paths that static data-safety probes
-  cannot inspect.
+  migration executes (Postgres `pg_locks`, MySQL `metadata_locks`, SQL
+  Server `sys.dm_tran_locks`, Oracle `v$lock`; SQLite is probed with a
+  non-blocking `BEGIN IMMEDIATE` that detects the migration session
+  holding the database write lock) and reports the lock modes observed,
+  including how long ungranted locks waited when measurable. Sampling
+  runs immediately, every 10ms, and once more at completion; locks
+  shorter than that can still fall between samples.
+- **Table rewrites** — each engine supplies a storage identity per table
+  (Postgres `relfilenode`, SQLite `rootpage`, SQL Server heap/clustered
+  allocation units, MySQL InnoDB tablespace id, Oracle segment id); a
+  change proves the table was rebuilt/rewritten. MySQL `ALGORITHM=`
+  clauses are additionally analyzed in the pre-flight check.
+- **Data safety** — for supported, recognized DDL/DML, live `count(*)`
+  probes run before execution to flag values discarded by `DROP COLUMN`,
+  rows that violate supported `NOT NULL`/`UNIQUE`/`CHECK`/foreign-key
+  changes (including inline constraints in `CREATE TABLE` and
+  `ADD COLUMN ... CHECK` against existing rows), values that cannot
+  survive a narrowed type, rows destroyed by `DROP`/`TRUNCATE`, and rows
+  matched by `DELETE`/`UPDATE` predicates — a `DELETE` without `WHERE`
+  that matches rows is critical. This is not a general SQL parser; see
+  limitations below.
+- **Analysis coverage** — dynamic execution (`EXEC`/`EXECUTE`/`PREPARE`/
+  `sp_executesql`/`EXECUTE IMMEDIATE`) whose SQL text is a literal, or a
+  variable assigned a literal earlier in the file, is extracted and run
+  through the same data-safety probes. Only opaque dynamic SQL (computed
+  names, `format(...)` patterns, external procedure bodies) produces an
+  informational coverage finding.
+- **Per-statement attribution** — multi-statement files report rows
+  affected, duration, and errors per statement (findings carry the
+  statement number), not just a summed total.
 - **Rollback** — `NNN_name.down.sql` files are applied in reverse order and
   the resulting schema is diffed against the pre-migration state (tables,
   columns, indexes, and constraints where supported by the engine). It also
@@ -49,9 +66,11 @@ with migration/catalog evidence for engine-specific checks.
   `--checksum`, shakedown additionally fingerprints every table's contents
   before each migration and verifies after rollback that the same rows
   (values included, order aside) are back — a down migration that deletes
-  and reinserts different values fails as critical. Missing down
-  migrations are reported as informational, not errors — pass
-  `--require-rollback` to make them critical instead.
+  and reinserts different values fails as critical. Without `--checksum`,
+  a rollback whose row counts match carries an informational note that
+  values were not verified. Missing down migrations are reported as
+  informational, not errors — pass `--require-rollback` to make them
+  critical instead.
 - **Image pulls** — before starting a scratch container (and in
   `shakedown init`), shakedown runs `docker pull` itself and streams
   progress: per-layer percentages, an elapsed-time heartbeat while a
@@ -73,7 +92,7 @@ chmod +x shakedown_linux_amd64
 [Releases](https://github.com/mAmineChniti/shakedown/releases) and install:
 
 ```bash
-sudo dpkg -i shakedown_0.3.6_amd64.deb
+sudo dpkg -i shakedown_0.3.7_amd64.deb
 ```
 
 **Arch Linux (AUR)** — via `yay` (or any AUR helper):
@@ -225,17 +244,23 @@ is disposable.
   databases), but fingerprints prove multiset equality of values, not that
   a live production restore would behave identically.
 - Scratch databases have no production workload — lock *modes* are
-  proven, lock *wait times* are not.
-- Dynamic SQL (`EXEC`/`EXECUTE`/`PREPARE`) is not statically analyzed; detected
-  keywords produce an informational coverage finding, but generated statements
-  and SQL hidden inside external procedures are not parsed.
-- Multi-statement files report summed row counts.
-- MySQL has no `relfilenode` equivalent; rewrite risk is inferred from
-  `ALGORITHM` clauses. SQLite and Oracle have no sampled lock source.
-- On SQLite, CHECK expressions are extracted from CREATE TABLE text and
-  foreign keys from `PRAGMA foreign_key_list`, so both join rollback diffs.
-  Constraints declared inline in `CREATE TABLE` are still outside the
-  complete data-safety preflight coverage.
+  proven and observed wait times are reported, but lock contention under
+  real concurrent traffic is not reproduced.
+- Lock sampling is polling (immediate sample, then every 10ms, plus a
+  final sweep): locks held for less than one interval can be missed.
+  SQLite's probe detects that the database write lock is held, not
+  per-table lock modes; Oracle sampling needs catalog privileges
+  (`v$lock`) and is best-effort.
+- Dynamic SQL is probed when its text is a literal or a variable assigned
+  a literal earlier in the file. Computed SQL (built from variables,
+  `format()` patterns, catalog lookups) and SQL inside external
+  procedures are flagged informationally, not parsed.
+- Rewrite detection depends on each engine's storage identity being
+  readable (MySQL's tablespace id comes from `innodb_tablespaces` and is
+  best-effort; where unavailable, `ALGORITHM=` analysis still applies).
+- Covered shapes are enumerated in *What it checks*; unrecognized exotic
+  syntax may be skipped by the pre-flight probes (runtime execution and
+  catalog/row-count checks always run).
 
 ## Development
 

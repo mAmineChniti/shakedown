@@ -1,0 +1,2 @@
+PREPARE stmt FROM 'DROP TABLE logs';
+EXECUTE stmt;

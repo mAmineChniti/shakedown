@@ -28,14 +28,21 @@ var (
 
 // Analyze implements PreCheck.
 func (d DataSafety) Analyze(ctx context.Context, sess Session, statements []string) []Finding {
+	vars := map[string]string{}
 	var out []Finding
-	for _, stmt := range statements {
-		out = append(out, d.analyzeStatement(ctx, sess, Normalize(stmt))...)
+	for i, stmt := range statements {
+		scanAssignments(stmt, vars)
+		for _, f := range d.analyzeStatement(ctx, sess, Normalize(stmt), vars, 0) {
+			if f.Statement == 0 {
+				f.Statement = i + 1
+			}
+			out = append(out, f)
+		}
 	}
 	return out
 }
 
-func (d DataSafety) analyzeStatement(ctx context.Context, sess Session, stmt string) []Finding {
+func (d DataSafety) analyzeStatement(ctx context.Context, sess Session, stmt string, vars map[string]string, depth int) []Finding {
 	toks := lexSQL(stmt)
 	if len(toks) == 0 {
 		return nil
@@ -50,9 +57,35 @@ func (d DataSafety) analyzeStatement(ctx context.Context, sess Session, stmt str
 		}
 		return d.dropNames(ctx, sess, stmt, toks, i, "RESTART", "CASCADE", "RESTRICT")
 	case isKw(toks[0], "CREATE"):
+		if len(toks) > 1 && isKw(toks[1], "TABLE") {
+			return d.analyzeCreateTable(ctx, sess, stmt, toks)
+		}
 		return d.analyzeCreateIndexToks(ctx, sess, stmt, toks)
 	case isKw(toks[0], "ALTER") && len(toks) > 1 && isKw(toks[1], "TABLE"):
 		return d.analyzeAlterTable(ctx, sess, stmt, toks)
+	case isKw(toks[0], "DELETE"):
+		return d.analyzeDelete(ctx, sess, stmt, toks)
+	case isKw(toks[0], "UPDATE"):
+		return d.analyzeUpdate(ctx, sess, stmt, toks)
+	}
+	// Dynamic execution with literal SQL: probe the generated statements.
+	if depth < 2 && hasDynamicKeyword(stmt) {
+		if inners, _ := extractDynamicSQL(stmt, vars); len(inners) > 0 {
+			var out []Finding
+			for _, inner := range inners {
+				for _, innerStmt := range SplitStatements(inner) {
+					for _, f := range d.analyzeStatement(ctx, sess, Normalize(innerStmt), vars, depth+1) {
+						if f.Evidence != "" {
+							f.Evidence = "dynamic SQL: " + f.Evidence
+						} else {
+							f.Evidence = "dynamic SQL literal"
+						}
+						out = append(out, f)
+					}
+				}
+			}
+			return out
+		}
 	}
 	return nil
 }
@@ -604,12 +637,7 @@ func (d DataSafety) algorithmProbe(action string) []Finding {
 }
 
 func (d DataSafety) addColumnProbe(ctx context.Context, sess Session, table, action string) []Finding {
-	if !strings.Contains(strings.ToUpper(action), "NOT NULL") {
-		return nil
-	}
-	if strings.Contains(strings.ToUpper(action), "DEFAULT") {
-		return nil
-	}
+	up := strings.ToUpper(action)
 	fields := strings.Fields(action)
 	if len(fields) < 3 {
 		return nil
@@ -622,6 +650,28 @@ func (d DataSafety) addColumnProbe(ctx context.Context, sess Session, table, act
 		return nil
 	}
 	col := fields[idx]
+
+	// Inline CHECK on the new column (e.g. SQLite ADD COLUMN ... CHECK
+	// (other_col > 0)): existing rows receive NULL for the new column, so
+	// probe them with the new column substituted by NULL. A CHECK that
+	// the existing rows violate will fail (or silently reject) the change
+	// on engines that validate it.
+	if expr, ok := parenAfterKeyword(action, reCheckKw); ok {
+		probeExpr := replaceIdentWord(expr, col, "NULL")
+		if n, err := checkViolationCount(ctx, sess, d.Dialect, table, probeExpr); err == nil && n > 0 {
+			return []Finding{finding(Critical,
+				fmt.Sprintf("CHECK constraint on new column %s.%s is violated by %d existing rows", table, col, n),
+				fmt.Sprintf("violating rows = %d", n),
+				"fix the data or relax the CHECK expression")}
+		}
+	}
+
+	if !strings.Contains(up, "NOT NULL") {
+		return nil
+	}
+	if strings.Contains(up, "DEFAULT") {
+		return nil
+	}
 	if n, err := probe(ctx, sess, fmt.Sprintf("SELECT count(*) FROM %s", q(d.Dialect, table))); err == nil && n > 0 {
 		return []Finding{finding(Critical,
 			fmt.Sprintf("ADD COLUMN %s NOT NULL without DEFAULT will fail on a non-empty table", col),
@@ -629,6 +679,33 @@ func (d DataSafety) addColumnProbe(ctx context.Context, sess Session, table, act
 			"add the column nullable, backfill, then SET NOT NULL — or provide a DEFAULT")}
 	}
 	return nil
+}
+
+var (
+	reCheckKw  = regexp.MustCompile(`(?i)\bCHECK\s*\(`)
+	reUniqueKw = regexp.MustCompile(`(?i)\bUNIQUE\b`)
+	reRefKw    = regexp.MustCompile(`(?i)\bREFERENCES\s+(\S+?)\s*\(([^)]+)\)`)
+	rePKKw     = regexp.MustCompile(`(?i)\bPRIMARY\s+KEY\b`)
+)
+
+// parenAfterKeyword returns the contents of the first parenthesized group
+// following a keyword match, e.g. the expression in "CHECK (x > 0)".
+func parenAfterKeyword(s string, re *regexp.Regexp) (string, bool) {
+	loc := re.FindStringIndex(s)
+	if loc == nil {
+		return "", false
+	}
+	expr := firstParen(s[loc[0]:])
+	return expr, expr != ""
+}
+
+// replaceIdentWord replaces whole-word occurrences of ident (quoted or
+// bare) in expr with repl.
+func replaceIdentWord(expr, ident, repl string) string {
+	bare := strings.Trim(ident, "\x22\x60[]")
+	expr = strings.ReplaceAll(expr, ident, repl)
+	re := regexp.MustCompile(`(?i)\b` + regexp.QuoteMeta(bare) + `\b`)
+	return re.ReplaceAllString(expr, repl)
 }
 
 // typeChangeProbe checks whether existing values survive a type change.
@@ -825,18 +902,15 @@ func (d DataSafety) addConstraintProbe(ctx context.Context, sess Session, table,
 		m := reFK.FindStringSubmatch(action)
 		if m == nil {
 			return []Finding{finding(Info,
-				"composite or unparsed FK on "+table+" — orphan check skipped",
+				"unparsed FK on "+table+" — orphan check skipped",
 				"unsupported FK shape", "")}
 		}
-		col, refTable, refCol := strings.TrimSpace(m[1]), strings.TrimSpace(m[2]), strings.TrimSpace(m[3])
-		if strings.Contains(col, ",") {
-			return []Finding{finding(Info,
-				"composite FK on "+table+" — orphan check skipped", "", "")}
+		cols := splitCols(m[1])
+		refCols := splitCols(m[3])
+		if len(cols) == 0 || len(cols) != len(refCols) {
+			return nil
 		}
-		orphanSQL := fmt.Sprintf(
-			`SELECT count(*) FROM %s t WHERE t.%s IS NOT NULL AND NOT EXISTS (SELECT 1 FROM %s r WHERE r.%s = t.%s)`,
-			q(d.Dialect, table), col, q(d.Dialect, refTable), refCol, col)
-		n, err := probe(ctx, sess, orphanSQL)
+		n, err := orphanCount(ctx, sess, d.Dialect, table, cols, strings.TrimSpace(m[2]), refCols)
 		if err != nil {
 			return nil
 		}
@@ -850,11 +924,53 @@ func (d DataSafety) addConstraintProbe(ctx context.Context, sess Session, table,
 				suggestion += ", or plan a two-step NOT VALID rollout"
 			}
 			return []Finding{finding(sev,
-				fmt.Sprintf("foreign key on %s.%s has %d orphan rows", table, col, n),
+				fmt.Sprintf("foreign key on %s (%s) has %d orphan rows", table, strings.Join(cols, ", "), n),
 				fmt.Sprintf("orphan rows = %d", n), suggestion)}
 		}
 	}
 	return nil
+}
+
+// orphanCount counts child rows whose FK values (single or composite) have
+// no matching parent row.
+func orphanCount(ctx context.Context, sess Session, d engine.Dialect, table string, cols []string, refTable string, refCols []string) (int64, error) {
+	var conds, pairs strings.Builder
+	for i, c := range cols {
+		conds.WriteString("t.")
+		conds.WriteString(q(d, c))
+		conds.WriteString(" IS NOT NULL AND ")
+		if i > 0 {
+			pairs.WriteString(" AND ")
+		}
+		fmt.Fprintf(&pairs, "r.%s = t.%s", q(d, refCols[i]), q(d, c))
+	}
+	sql := fmt.Sprintf(
+		`SELECT count(*) FROM %s t WHERE %sNOT EXISTS (SELECT 1 FROM %s r WHERE %s)`,
+		q(d, table), conds.String(), q(d, refTable), pairs.String())
+	return probe(ctx, sess, sql)
+}
+
+func splitCols(s string) []string {
+	var out []string
+	for _, p := range strings.Split(s, ",") {
+		p = strings.TrimSpace(p)
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// dupGroupCount counts duplicate groups for a column list on a table.
+func dupGroupCount(ctx context.Context, sess Session, d engine.Dialect, table string, cols string) (int64, error) {
+	return probe(ctx, sess, fmt.Sprintf(
+		`SELECT count(*) FROM (SELECT 1 FROM %s GROUP BY %s HAVING count(*) > 1) d`,
+		q(d, table), cols))
+}
+
+// checkViolationCount counts rows where expr is false (not true).
+func checkViolationCount(ctx context.Context, sess Session, d engine.Dialect, table, expr string) (int64, error) {
+	return probe(ctx, sess, fmt.Sprintf("SELECT count(*) FROM %s WHERE NOT (%s)", q(d, table), expr))
 }
 
 // firstParen returns the contents of the first parenthesized group.
@@ -876,4 +992,280 @@ func firstParen(s string) string {
 		}
 	}
 	return ""
+}
+
+// ---- CREATE TABLE inline constraints ----
+
+// analyzeCreateTable probes inline CHECK/UNIQUE/PRIMARY KEY/FOREIGN KEY
+// constraints declared in a CREATE TABLE against rows the target table
+// already holds (e.g. CREATE TABLE IF NOT EXISTS recreating an existing
+// table shape, or a table-rebuild script). A brand-new table holds no rows
+// yet, so its inline constraints cannot be violated by existing data and
+// the probe is skipped when the table does not exist.
+func (d DataSafety) analyzeCreateTable(ctx context.Context, sess Session, stmt string, toks []sqlTok) []Finding {
+	i := 2 // skip CREATE TABLE
+	for i < len(toks) {
+		t := strings.ToUpper(toks[i].text)
+		if t == "IF" || t == "NOT" || t == "EXISTS" || t == "TEMP" || t == "TEMPORARY" || t == "UNLOGGED" || t == "GLOBAL" || t == "LOCAL" {
+			i++
+			continue
+		}
+		break
+	}
+	if i >= len(toks) {
+		return nil
+	}
+	table := strings.TrimSuffix(toks[i].text, "(")
+	body := firstParen(stmt[toks[i].end:])
+	if body == "" {
+		return nil // CREATE TABLE ... AS / LIKE: no inline constraint body
+	}
+	if _, err := probe(ctx, sess, fmt.Sprintf("SELECT count(*) FROM %s", q(d.Dialect, table))); err != nil {
+		return nil // fresh table: no existing rows to violate constraints
+	}
+	var out []Finding
+	for _, part := range splitActions(body) {
+		out = append(out, d.createTablePartProbe(ctx, sess, table, part)...)
+	}
+	return out
+}
+
+func (d DataSafety) createTablePartProbe(ctx context.Context, sess Session, table, part string) []Finding {
+	up := strings.ToUpper(part)
+	var out []Finding
+
+	if expr, ok := parenAfterKeyword(part, reCheckKw); ok {
+		if n, err := checkViolationCount(ctx, sess, d.Dialect, table, expr); err == nil && n > 0 {
+			out = append(out, finding(Critical,
+				fmt.Sprintf("CHECK constraint in CREATE TABLE %s is violated by %d existing rows", table, n),
+				fmt.Sprintf("violating rows = %d", n),
+				"fix the data or relax the CHECK expression"))
+		}
+	}
+
+	isTableLevel := func(kw string) bool { return strings.HasPrefix(up, kw) }
+	col := colName(part)
+
+	switch {
+	case isTableLevel("UNIQUE"):
+		if cols := firstParen(part); cols != "" {
+			out = append(out, d.uniqueDupFinding(ctx, sess, table, cols)...)
+		}
+	case isTableLevel("PRIMARY KEY"):
+		if cols := firstParen(part); cols != "" {
+			out = append(out, d.pkFinding(ctx, sess, table, cols)...)
+		}
+	case isTableLevel("FOREIGN KEY"):
+		if m := reFK.FindStringSubmatch(part); m != nil {
+			cols, refCols := splitCols(m[1]), splitCols(m[3])
+			if len(cols) > 0 && len(cols) == len(refCols) {
+				if n, err := orphanCount(ctx, sess, d.Dialect, table, cols, strings.TrimSpace(m[2]), refCols); err == nil && n > 0 {
+					out = append(out, finding(Critical,
+						fmt.Sprintf("foreign key in CREATE TABLE %s (%s) has %d orphan rows", table, strings.Join(cols, ", "), n),
+						fmt.Sprintf("orphan rows = %d", n), "clean orphans first"))
+				}
+			}
+		}
+	case strings.HasPrefix(up, "CONSTRAINT"), strings.HasPrefix(up, "CHECK"):
+		// Named table-level constraint; CHECK handled above, UNIQUE/PK/FK
+		// after the constraint name fall through to the keyword checks below.
+		out = append(out, d.namedConstraintProbe(ctx, sess, table, part, up)...)
+	default:
+		// Column definition: inline UNIQUE / PRIMARY KEY / REFERENCES.
+		if reUniqueKw.MatchString(part) && !strings.Contains(up, "PRIMARY KEY") {
+			out = append(out, d.uniqueDupFinding(ctx, sess, table, col)...)
+		}
+		if rePKKw.MatchString(part) {
+			out = append(out, d.pkFinding(ctx, sess, table, col)...)
+		}
+		if m := reRefKw.FindStringSubmatch(part); m != nil {
+			refCols := splitCols(m[2])
+			if len(refCols) == 1 {
+				if n, err := orphanCount(ctx, sess, d.Dialect, table, []string{col}, strings.TrimSpace(m[1]), refCols); err == nil && n > 0 {
+					out = append(out, finding(Critical,
+						fmt.Sprintf("foreign key in CREATE TABLE %s.%s has %d orphan rows", table, col, n),
+						fmt.Sprintf("orphan rows = %d", n), "clean orphans first"))
+				}
+			}
+		}
+	}
+	return out
+}
+
+func (d DataSafety) namedConstraintProbe(ctx context.Context, sess Session, table, part, up string) []Finding {
+	switch {
+	case strings.Contains(up, "UNIQUE"):
+		if cols := firstParen(part); cols != "" {
+			return d.uniqueDupFinding(ctx, sess, table, cols)
+		}
+	case strings.Contains(up, "PRIMARY KEY"):
+		if cols := firstParen(part); cols != "" {
+			return d.pkFinding(ctx, sess, table, cols)
+		}
+	case strings.Contains(up, "FOREIGN KEY"):
+		if m := reFK.FindStringSubmatch(part); m != nil {
+			cols, refCols := splitCols(m[1]), splitCols(m[3])
+			if len(cols) > 0 && len(cols) == len(refCols) {
+				if n, err := orphanCount(ctx, sess, d.Dialect, table, cols, strings.TrimSpace(m[2]), refCols); err == nil && n > 0 {
+					return []Finding{finding(Critical,
+						fmt.Sprintf("foreign key in CREATE TABLE %s (%s) has %d orphan rows", table, strings.Join(cols, ", "), n),
+						fmt.Sprintf("orphan rows = %d", n), "clean orphans first")}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (d DataSafety) uniqueDupFinding(ctx context.Context, sess Session, table, cols string) []Finding {
+	quoted := make([]string, 0, len(splitCols(cols)))
+	for _, c := range splitCols(cols) {
+		quoted = append(quoted, q(d.Dialect, c))
+	}
+	n, err := dupGroupCount(ctx, sess, d.Dialect, table, strings.Join(quoted, ", "))
+	if err != nil || n == 0 {
+		return nil
+	}
+	return []Finding{finding(Critical,
+		fmt.Sprintf("uniqueness constraint in CREATE TABLE %s will fail: %d duplicate groups", table, n),
+		fmt.Sprintf("duplicate groups = %d", n),
+		"deduplicate first")}
+}
+
+func (d DataSafety) pkFinding(ctx context.Context, sess Session, table, cols string) []Finding {
+	var out []Finding
+	out = append(out, d.uniqueDupFinding(ctx, sess, table, cols)...)
+	var conds []string
+	for _, c := range splitCols(cols) {
+		conds = append(conds, q(d.Dialect, c)+" IS NULL")
+	}
+	if len(conds) > 0 {
+		if n, err := probe(ctx, sess, fmt.Sprintf("SELECT count(*) FROM %s WHERE %s",
+			q(d.Dialect, table), strings.Join(conds, " OR "))); err == nil && n > 0 {
+			out = append(out, finding(Critical,
+				fmt.Sprintf("PRIMARY KEY in CREATE TABLE %s will fail: %d rows have NULL key values", table, n),
+				fmt.Sprintf("null-key rows = %d", n),
+				"backfill key columns or drop the inline PRIMARY KEY"))
+		}
+	}
+	return out
+}
+
+// ---- DELETE / UPDATE probes ----
+
+// findKwToken returns the index of the first token equal-fold to kw at
+// paren depth zero after position from, or -1.
+func findKwToken(toks []sqlTok, kw string, from int) int {
+	depth := 0
+	for i := from; i < len(toks); i++ {
+		if depth == 0 && isKw(toks[i], kw) {
+			return i
+		}
+		depth += strings.Count(toks[i].text, "(") - strings.Count(toks[i].text, ")")
+		if depth < 0 {
+			depth = 0
+		}
+	}
+	return -1
+}
+
+// aliasAfterTable returns an optional table alias ("AS name" or bare name)
+// appearing between the table token at idx and the first token in stopKws.
+func aliasAfterTable(toks []sqlTok, idx int, stopKws ...string) string {
+	j := idx + 1
+	if j >= len(toks) {
+		return ""
+	}
+	if isKw(toks[j], "AS") && j+1 < len(toks) {
+		return toks[j+1].text
+	}
+	for _, kw := range stopKws {
+		if isKw(toks[j], kw) {
+			return ""
+		}
+	}
+	if strings.ContainsAny(toks[j].text, "(),;") {
+		return ""
+	}
+	return toks[j].text
+}
+
+func (d DataSafety) dmlCountProbe(ctx context.Context, sess Session, table, alias, where string) (int64, error) {
+	from := q(d.Dialect, table)
+	if alias != "" {
+		from += " AS " + q(d.Dialect, alias)
+	}
+	sql := "SELECT count(*) FROM " + from
+	if where != "" {
+		sql += " WHERE " + where
+	}
+	return probe(ctx, sess, sql)
+}
+
+func (d DataSafety) analyzeDelete(ctx context.Context, sess Session, stmt string, toks []sqlTok) []Finding {
+	var tableIdx int
+	switch {
+	case len(toks) > 2 && isKw(toks[1], "FROM"):
+		tableIdx = 2
+	case len(toks) > 3 && isKw(toks[2], "FROM"):
+		tableIdx = 3 // DELETE alias FROM t alias
+	default:
+		return nil
+	}
+	if tableIdx >= len(toks) {
+		return nil
+	}
+	table := toks[tableIdx].text
+	alias := aliasAfterTable(toks, tableIdx, "WHERE")
+	where := ""
+	if w := findKwToken(toks, "WHERE", tableIdx+1); w >= 0 {
+		where = strings.TrimSpace(stmt[toks[w].end:])
+	}
+	n, err := d.dmlCountProbe(ctx, sess, table, alias, where)
+	if err != nil || n == 0 {
+		return nil
+	}
+	if where == "" {
+		return []Finding{finding(Critical,
+			fmt.Sprintf("DELETE without WHERE will remove all %d rows from %s", n, table),
+			fmt.Sprintf("matching rows = %d", n),
+			"add a WHERE clause, or archive the rows first")}
+	}
+	return []Finding{finding(Warning,
+		fmt.Sprintf("DELETE will remove %d rows from %s matching its predicate", n, table),
+		fmt.Sprintf("matching rows = %d", n),
+		"verify the predicate selects only rows meant to be deleted")}
+}
+
+func (d DataSafety) analyzeUpdate(ctx context.Context, sess Session, stmt string, toks []sqlTok) []Finding {
+	i := 1
+	if i < len(toks) && isKw(toks[i], "ONLY") {
+		i++
+	}
+	if i+1 >= len(toks) {
+		return nil
+	}
+	table := toks[i].text
+	setIdx := findKwToken(toks, "SET", i+1)
+	if setIdx < 0 {
+		return nil
+	}
+	alias := aliasAfterTable(toks, i, "SET")
+	where := ""
+	if w := findKwToken(toks, "WHERE", setIdx+1); w >= 0 {
+		where = strings.TrimSpace(stmt[toks[w].end:])
+	}
+	n, err := d.dmlCountProbe(ctx, sess, table, alias, where)
+	if err != nil || n == 0 {
+		return nil
+	}
+	if where == "" {
+		return []Finding{finding(Warning,
+			fmt.Sprintf("UPDATE without WHERE will touch all %d rows in %s", n, table),
+			fmt.Sprintf("matching rows = %d", n),
+			"confirm a whole-table update is intended; consider a batched backfill")}
+	}
+	return []Finding{finding(Info,
+		fmt.Sprintf("UPDATE will touch %d rows in %s matching its predicate", n, table),
+		fmt.Sprintf("matching rows = %d", n), "")}
 }

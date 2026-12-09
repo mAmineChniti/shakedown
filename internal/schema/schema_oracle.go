@@ -23,7 +23,32 @@ func snapshotOracle(ctx context.Context, db *sql.DB) (map[string]TableInfo, erro
 	if err := oracleConstraints(ctx, db, infos); err != nil {
 		return nil, err
 	}
+	oracleStorageTokens(ctx, db, infos)
 	return oracleRowCounts(ctx, db, names, infos)
+}
+
+// oracleStorageTokens records each table's segment id. ALTER TABLE ...
+// MOVE / rebuild allocates a new segment, changing the id. Best effort:
+// dba_segments may not be readable by the scratch user, in which case
+// tables simply carry no token and rewrite detection skips them.
+func oracleStorageTokens(ctx context.Context, db *sql.DB, infos map[string]*TableInfo) {
+	rows, err := db.QueryContext(ctx, `
+		SELECT segment_name, segment_id FROM dba_segments
+		WHERE segment_type = 'TABLE' AND owner = USER`)
+	if err != nil {
+		return
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var name string
+		var id int64
+		if err := rows.Scan(&name, &id); err != nil {
+			return
+		}
+		if info, ok := infos[name]; ok {
+			info.RewriteToken = fmt.Sprintf("segment:%d", id)
+		}
+	}
 }
 
 func oracleTables(ctx context.Context, db *sql.DB) ([]string, map[string]*TableInfo, error) {

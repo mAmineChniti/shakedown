@@ -14,7 +14,7 @@ import (
 // CREATE TABLE text in sqlite_master, so both appear in
 // TableInfo.Constraints and participate in rollback diffs.
 func snapshotSQLite(ctx context.Context, db *sql.DB) (map[string]TableInfo, error) {
-	names, err := sqliteTableNames(ctx, db)
+	names, rootpages, err := sqliteTableNames(ctx, db)
 	if err != nil {
 		return nil, err
 	}
@@ -23,7 +23,8 @@ func snapshotSQLite(ctx context.Context, db *sql.DB) (map[string]TableInfo, erro
 	for _, name := range names {
 		info := TableInfo{
 			Name: name, Schema: "main",
-			Columns: map[string]string{}, Indexes: map[string]string{},
+			RewriteToken: fmt.Sprintf("rootpage:%d", rootpages[name]),
+			Columns:      map[string]string{}, Indexes: map[string]string{},
 			Constraints: map[string]string{},
 		}
 		if err := sqliteColumns(ctx, db, name, info.Columns); err != nil {
@@ -45,28 +46,31 @@ func snapshotSQLite(ctx context.Context, db *sql.DB) (map[string]TableInfo, erro
 	return out, nil
 }
 
-func sqliteTableNames(ctx context.Context, db *sql.DB) ([]string, error) {
+func sqliteTableNames(ctx context.Context, db *sql.DB) ([]string, map[string]int64, error) {
 	rows, err := db.QueryContext(ctx, `
-		SELECT name FROM sqlite_master
+		SELECT name, rootpage FROM sqlite_master
 		WHERE type = 'table' AND name NOT LIKE 'sqlite_%'
 		ORDER BY name`)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer func() { _ = rows.Close() }()
 
 	var names []string
+	rootpages := map[string]int64{}
 	for rows.Next() {
 		var name string
-		if err := rows.Scan(&name); err != nil {
-			return nil, err
+		var rootpage sql.NullInt64
+		if err := rows.Scan(&name, &rootpage); err != nil {
+			return nil, nil, err
 		}
 		names = append(names, name)
+		rootpages[name] = rootpage.Int64
 	}
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return names, nil
+	return names, rootpages, nil
 }
 
 func sqliteColumns(ctx context.Context, db *sql.DB, table string, columns map[string]string) error {

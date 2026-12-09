@@ -14,9 +14,15 @@ import (
 
 // TableInfo captures per-table catalog state relevant to verification.
 type TableInfo struct {
-	Name        string            `json:"name"`
-	Schema      string            `json:"schema"`
-	RelFileNode int64             `json:"relfilenode"`
+	Name        string `json:"name"`
+	Schema      string `json:"schema"`
+	RelFileNode int64  `json:"relfilenode"`
+
+	// RewriteToken identifies the table's physical storage (relfilenode,
+	// rootpage, allocation units, tablespace id, segment id). A change
+	// between snapshots means the table was rebuilt/rewritten.
+	RewriteToken string `json:"rewrite_token,omitempty"`
+
 	Columns     map[string]string `json:"columns"`     // column -> formatted type
 	Indexes     map[string]string `json:"indexes"`     // index name -> definition
 	Constraints map[string]string `json:"constraints"` // constraint name -> definition

@@ -29,7 +29,38 @@ func snapshotMySQL(ctx context.Context, db *sql.DB) (map[string]TableInfo, error
 	if err := mysqlConstraints(ctx, db, infos); err != nil {
 		return nil, err
 	}
+	mysqlStorageTokens(ctx, db, infos)
 	return mysqlRowCounts(ctx, db, infos)
+}
+
+// mysqlStorageTokens records each table's InnoDB tablespace id from
+// information_schema.innodb_tablespaces. A table rebuild (e.g.
+// ALGORITHM=COPY) allocates a new tablespace, changing the id. Best
+// effort: servers/views without the column simply yield no token.
+func mysqlStorageTokens(ctx context.Context, db *sql.DB, infos map[mysqlTableKey]*TableInfo) {
+	rows, err := db.QueryContext(ctx, `SELECT SPACE, NAME FROM information_schema.innodb_tablespaces`)
+	if err != nil {
+		return
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var space int64
+		var name string
+		if err := rows.Scan(&space, &name); err != nil {
+			return
+		}
+		// NAME is "<schema>/<table>" with "/" and "\" in identifiers
+		// escaped as @002f / @005c.
+		unescaped := strings.ReplaceAll(strings.ReplaceAll(name, "@002f", "/"), "@005c", `\`)
+		i := strings.LastIndex(unescaped, "/")
+		if i < 0 {
+			continue
+		}
+		key := mysqlTableKey{unescaped[:i], unescaped[i+1:]}
+		if info, ok := infos[key]; ok {
+			info.RewriteToken = fmt.Sprintf("tablespace:%d", space)
+		}
+	}
 }
 
 func mysqlTables(ctx context.Context, db *sql.DB) (map[mysqlTableKey]*TableInfo, error) {

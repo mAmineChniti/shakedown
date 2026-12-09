@@ -41,6 +41,10 @@ type Finding struct {
 	Message    string   `json:"message"`
 	Evidence   string   `json:"evidence,omitempty"`
 	Suggestion string   `json:"suggestion,omitempty"`
+
+	// Statement is the 1-based index of the migration statement that
+	// produced the finding, or 0 when not attributable to one statement.
+	Statement int `json:"statement,omitempty"`
 }
 
 // Session carries the live connection and dialect to checks.
@@ -65,12 +69,9 @@ type PostCheck interface {
 // ForDialect returns the default check pipeline for an engine.
 func ForDialect(d engine.Dialect) (pre []PreCheck, post []PostCheck) {
 	pre = []PreCheck{DataSafety{Dialect: d}, DynamicSQLCoverageCheck{}}
-	post = []PostCheck{RowCountCheck{}}
-	if d == engine.Postgres {
-		// relfilenode gives Postgres a definitive rewrite signal; MySQL
-		// has no equivalent, so rewrite risk there is reported by the
-		// data-safety pre-check from the ALGORITHM clause instead.
-		post = append([]PostCheck{RewriteCheck{}}, post...)
-	}
+	// RewriteCheck is dialect-agnostic: each snapshot reader supplies a
+	// storage token (relfilenode, rootpage, allocation units, tablespace
+	// id, segment id) and the check no-ops where none is available.
+	post = []PostCheck{RewriteCheck{}, RowCountCheck{}}
 	return pre, post
 }
