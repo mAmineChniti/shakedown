@@ -33,7 +33,7 @@ import (
 )
 
 // Version is set at release time via -ldflags.
-var Version = "0.3.0"
+var Version = "0.3.1"
 
 func main() {
 	if len(os.Args) == 2 && (os.Args[1] == "--version" || os.Args[1] == "-version" || os.Args[1] == "version") {
@@ -41,11 +41,11 @@ func main() {
 		return
 	}
 	if len(os.Args) == 2 && (os.Args[1] == "cleanup" || os.Args[1] == "--cleanup") {
-		exitCode := cleanupDocker(os.Stdout, os.Stderr, false)
+		exitCode := cleanupDocker(context.Background(), os.Stdout, os.Stderr, false)
 		os.Exit(exitCode)
 	}
 	if len(os.Args) == 2 && os.Args[1] == "--cleanup-dry-run" {
-		exitCode := cleanupDocker(os.Stdout, os.Stderr, true)
+		exitCode := cleanupDocker(context.Background(), os.Stdout, os.Stderr, true)
 		os.Exit(exitCode)
 	}
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
@@ -100,6 +100,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	files, err := runner.LoadMigrations(migArgs)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "shakedown: %v\n", err)
+		return 2
+	}
+
 	eng, err := newEngine(ctx, *dbEngine, *version, *dsn, *allowRemote)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "shakedown: %v\n", err)
@@ -114,12 +120,6 @@ func run(args []string, stdout, stderr io.Writer) int {
 		defer cancel()
 		_ = eng.Teardown(tctx)
 	}()
-
-	files, err := runner.LoadMigrations(migArgs)
-	if err != nil {
-		_, _ = fmt.Fprintf(stderr, "shakedown: %v\n", err)
-		return 2
-	}
 
 	r := runner.New(eng)
 	results, runErr := r.Run(ctx, files)
@@ -243,6 +243,7 @@ Flags:
   --stats FILE           synthetic rows: lines of "table rows"
   --format FMT           text (default), json, or markdown
   --min-severity SEV     info|warning|critical (default warning)
+  --no-interactive       disable the interactive setup wizard (use flags only)
 
 Examples:
   shakedown --version 16 --baseline schema.sql migrations/
@@ -451,9 +452,9 @@ func interactive(fs *flag.FlagSet, stderr io.Writer) ([]string, error) {
 // cleanupDocker removes any leftover shakedown-* scratch containers.
 // Useful after a crash or kill that bypassed normal teardown. With dryRun
 // set it only lists what would be removed.
-func cleanupDocker(stdout, stderr io.Writer, dryRun bool) int {
+func cleanupDocker(ctx context.Context, stdout, stderr io.Writer, dryRun bool) int {
 	args := []string{"ps", "-aq", "--filter", "label=shakedown=true"}
-	out, err := exec.Command("docker", args...).Output()
+	out, err := exec.CommandContext(ctx, "docker", args...).Output()
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "shakedown: docker: %v\n", err)
 		return 2
@@ -468,7 +469,7 @@ func cleanupDocker(stdout, stderr io.Writer, dryRun bool) int {
 		return 0
 	}
 	args = append([]string{"rm", "-f"}, ids...)
-	if o, err := exec.Command("docker", args...).CombinedOutput(); err != nil {
+	if o, err := exec.CommandContext(ctx, "docker", args...).CombinedOutput(); err != nil {
 		_, _ = fmt.Fprintf(stderr, "shakedown: docker rm: %v\n%s", err, o)
 		return 2
 	}
