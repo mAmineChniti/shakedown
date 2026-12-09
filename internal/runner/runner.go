@@ -136,33 +136,48 @@ func (r *Runner) Run(ctx context.Context, files []string) ([]MigrationResult, er
 	results := make([]MigrationResult, 0, len(files))
 	befores := make([]map[string]schema.TableInfo, 0, len(files))
 	for _, f := range files {
-		sqlText, err := os.ReadFile(f)
+		res, before, err := r.applyMigration(ctx, db, samplerDB, migID, f)
+		results = append(results, res)
+		befores = append(befores, before)
 		if err != nil {
 			return results, err
 		}
-		before, err := schema.Snapshot(ctx, db, r.dialect)
-		if err != nil {
-			return results, fmt.Errorf("pre-migration snapshot for %s: %w", f, err)
-		}
-		befores = append(befores, before)
-		res := r.runOne(ctx, db, samplerDB, migID, before, f, string(sqlText))
-		results = append(results, res)
-		if res.Err != "" {
-			return results, fmt.Errorf("migration %s failed: %s", f, res.Err)
-		}
 	}
 
-	// Rollback verification: apply down migrations in reverse order and
-	// diff the resulting schema against each migration's pre-state.
+	r.verifyAllRollbacks(ctx, db, files, befores, results)
+
+	return results, nil
+}
+
+// applyMigration reads one migration file, snapshots the pre-state, runs
+// it through the one-connection runner, and returns the result plus the
+// pre-state snapshot for rollback verification.
+func (r *Runner) applyMigration(ctx context.Context, db, samplerDB *sql.DB, migID int64, file string) (MigrationResult, map[string]schema.TableInfo, error) {
+	sqlText, err := os.ReadFile(file)
+	if err != nil {
+		return MigrationResult{}, nil, err
+	}
+	before, err := schema.Snapshot(ctx, db, r.dialect)
+	if err != nil {
+		return MigrationResult{}, nil, fmt.Errorf("pre-migration snapshot for %s: %w", file, err)
+	}
+	res := r.runOne(ctx, db, samplerDB, migID, before, file, string(sqlText))
+	if res.Err != "" {
+		return res, before, fmt.Errorf("migration %s failed: %s", file, res.Err)
+	}
+	return res, before, nil
+}
+
+// verifyAllRollbacks applies down migrations in reverse order and diffs
+// each against its pre-migration snapshot. Stops at the first migration
+// without a down file, since the database can no longer be rolled back.
+func (r *Runner) verifyAllRollbacks(ctx context.Context, db *sql.DB, files []string, befores []map[string]schema.TableInfo, results []MigrationResult) {
 	for i := len(files) - 1; i >= 0; i-- {
 		r.verifyRollback(ctx, db, files[i], befores[i], &results[i])
 		if findDownFile(files[i]) == "" {
-			// Without a down migration the DB is not rolled back, so
-			// subsequent (earlier) rollback checks would be misleading.
 			break
 		}
 	}
-	return results, nil
 }
 
 // verifyRollback applies the down migration paired with file (if one
