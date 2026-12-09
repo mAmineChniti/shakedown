@@ -72,13 +72,43 @@ func TestChecksumVerifiesRestoredValues(t *testing.T) {
 	}
 }
 
-func TestWithoutChecksumValueDriftIsInvisible(t *testing.T) {
+func TestAutoChecksumCatchesValueDriftOnSmallDatabase(t *testing.T) {
+	// No --checksum flag, but the scratch DB is tiny: fingerprinting
+	// enables itself and catches the value drift.
 	down := `UPDATE items SET val = 'z' WHERE val = 'temp';`
 	results := runChecksumScenario(t, down, false)
+	found := false
+	for _, f := range results[0].Rollback {
+		if f.Check == "rollback-data" && f.Severity == checks.Critical {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected auto-checksum critical rollback-data finding, got %v", results[0].Rollback)
+	}
+}
+
+func TestLargeDatabaseSkipsAutoChecksum(t *testing.T) {
+	// Above the auto cap (and without --checksum), values are not
+	// verified: drift stays invisible at warning+, but the informational
+	// "values not verified" note must appear.
+	old := autoChecksumMaxRows
+	autoChecksumMaxRows = 0
+	defer func() { autoChecksumMaxRows = old }()
+
+	down := `UPDATE items SET val = 'z' WHERE val = 'temp';`
+	results := runChecksumScenario(t, down, false)
+	noteFound := false
 	for _, f := range results[0].Rollback {
 		if f.Check == "rollback-data" && f.Severity >= checks.Warning {
-			t.Fatalf("checksum off must not catch value drift at warning+, got %+v", f)
+			t.Fatalf("above auto cap must not catch value drift at warning+, got %+v", f)
 		}
+		if f.Check == "rollback-data" && f.Severity == checks.Info {
+			noteFound = true
+		}
+	}
+	if !noteFound {
+		t.Fatalf("expected informational values-not-verified note, got %v", results[0].Rollback)
 	}
 }
 
@@ -200,6 +230,9 @@ func TestSQLiteLockSamplerProbesWriteLock(t *testing.T) {
 	}
 	if res.Locks[0].WaitSeconds <= 0 {
 		t.Errorf("expected positive held duration, got %+v", res.Locks[0])
+	}
+	if res.LockSamples == 0 {
+		t.Errorf("expected sampler poll count to be recorded")
 	}
 }
 

@@ -24,6 +24,7 @@ func sampleResults() []runner.MigrationResult {
 			Locks: []runner.LockObservation{
 				{Relation: "users", Mode: "AccessExclusiveLock", Granted: true, WaitSeconds: 0.42},
 			},
+			LockSamples: 37,
 			Findings: []checks.Finding{
 				{
 					Check: "data-safety", Severity: checks.Warning, Statement: 2,

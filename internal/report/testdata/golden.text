@@ -1,9 +1,9 @@
-migrations/001_add_age.sql  ok  (123ms, 50000 rows affected, 1 lock observations)
+migrations/001_add_age.sql  ok  (123ms, 50000 rows affected, 1 lock observations, 37 lock samples)
     stmt 1: 0 rows (1ms) ALTER TABLE users ADD COLUMN age int
     stmt 2: 50000 rows (122ms) UPDATE users SET age = age + 1 WHERE age IS NOT NULL
     lock: AccessExclusiveLock on users (granted=true) (waited 0.42s)
     [warning stmt 2] CREATE INDEX idx_users_age takes a SHARE lock that blocks writes — no CONCURRENTLY in statement
         suggestion: use CREATE INDEX CONCURRENTLY
     [rollback/info] down migration restores the pre-migration schema — normalized schema diff is empty
-migrations/002_drop.sql  FAILED: ERROR: column "missing" does not exist (SQLSTATE 42703)  (4ms, 0 rows affected, 0 lock observations)
+migrations/002_drop.sql  FAILED: ERROR: column "missing" does not exist (SQLSTATE 42703)  (4ms, 0 rows affected, 0 lock observations, 0 lock samples)
     [critical] dropping column name discards 50000 non-null values — non-null count = 50000

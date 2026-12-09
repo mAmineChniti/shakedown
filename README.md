@@ -33,8 +33,10 @@ with migration/catalog evidence for engine-specific checks.
   non-blocking `BEGIN IMMEDIATE` that detects the migration session
   holding the database write lock) and reports the lock modes observed,
   including how long ungranted locks waited when measurable. Sampling
-  runs immediately, every 10ms, and once more at completion; locks
-  shorter than that can still fall between samples.
+  runs immediately, every 10ms, and once more at completion; the report
+  includes the poll count (`lock_samples`) behind the observations, and
+  locks shorter than one interval can still fall between samples
+  (tracked: [#1](https://github.com/mAmineChniti/shakedown/issues/1)).
 - **Table rewrites** — each engine supplies a storage identity per table
   (Postgres `relfilenode`, SQLite `rootpage`, SQL Server heap/clustered
   allocation units, MySQL InnoDB tablespace id, Oracle segment id); a
@@ -50,11 +52,15 @@ with migration/catalog evidence for engine-specific checks.
   that matches rows is critical. This is not a general SQL parser; see
   limitations below.
 - **Analysis coverage** — dynamic execution (`EXEC`/`EXECUTE`/`PREPARE`/
-  `sp_executesql`/`EXECUTE IMMEDIATE`) whose SQL text is a literal, or a
-  variable assigned a literal earlier in the file, is extracted and run
-  through the same data-safety probes. Only opaque dynamic SQL (computed
-  names, `format(...)` patterns, external procedure bodies) produces an
-  informational coverage finding.
+  `sp_executesql`/`EXECUTE IMMEDIATE`) is extracted and run through the
+  same data-safety probes whenever its SQL text is statically knowable:
+  string literals, variables assigned a literal earlier (including
+  PL/pgSQL `DECLARE ... :=`), `+`/`||` concatenations of resolvable
+  operands (including `QUOTENAME(...)`), and Postgres `format()` calls
+  whose placeholders and arguments all resolve. Only truly opaque
+  dynamic SQL (computed names, catalog-driven SQL, external procedure
+  bodies) produces an informational coverage finding
+  (tracking: [#3](https://github.com/mAmineChniti/shakedown/issues/3)).
 - **Per-statement attribution** — multi-statement files report rows
   affected, duration, and errors per statement (findings carry the
   statement number), not just a summed total.
@@ -63,12 +69,14 @@ with migration/catalog evidence for engine-specific checks.
   columns, indexes, and constraints where supported by the engine). It also
   compares per-table row counts as a coarse data-restoration signal; equal
   counts do not prove that the original values were restored. With
-  `--checksum`, shakedown additionally fingerprints every table's contents
-  before each migration and verifies after rollback that the same rows
-  (values included, order aside) are back — a down migration that deletes
-  and reinserts different values fails as critical. Without `--checksum`,
-  a rollback whose row counts match carries an informational note that
-  values were not verified. Missing down migrations are reported as
+  `--checksum` — and automatically on small scratch databases (≤100,000
+  total rows, where the full scan is cheap) — shakedown fingerprints
+  every table's contents before each migration and verifies after
+  rollback that the same rows (values included, order aside) are back:
+  a down migration that deletes and reinserts different values fails as
+  critical. Above that size without `--checksum`, a rollback whose row
+  counts match carries an informational note that values were not
+  verified. Missing down migrations are reported as
   informational, not errors — pass `--require-rollback` to make them
   critical instead.
 - **Image pulls** — before starting a scratch container (and in
@@ -92,7 +100,7 @@ chmod +x shakedown_linux_amd64
 [Releases](https://github.com/mAmineChniti/shakedown/releases) and install:
 
 ```bash
-sudo dpkg -i shakedown_0.3.7_amd64.deb
+sudo dpkg -i shakedown_0.3.8_amd64.deb
 ```
 
 **Arch Linux (AUR)** — via `yay` (or any AUR helper):
@@ -137,9 +145,12 @@ shakedown init oracle 23-slim-faststart
 
 Running `shakedown` with no arguments on a terminal launches a guided
 wizard for the engine/version, migration path, optional baseline/data/
-stats files, and output format. Arrow keys move, enter opens a folder or
-selects a file, `o`/`→` opens folders, and tab skips an optional picker.
-Flags you already passed are used as the defaults; ctrl+c cancels.
+stats files, and output format — including `--checksum` and
+`--require-rollback` confirms. Arrow keys move; `o`/`l`/`→`/`enter`
+opens a folder or selects the highlighted file; `h`/`←`/backspace go
+up a directory and `esc` closes the picker; tab skips an optional
+picker. Flags you already passed are used as the defaults; ctrl+c
+cancels.
 
 ### Command line
 
@@ -165,7 +176,7 @@ The flags build the **starting state** the migrations run against:
 | `--format` | `-f` | Output: `text` (default, colored), `json`, `markdown` |
 | `--min-severity` | `-m` | Lowest severity that fails the run: `info`, `warning` (default), `critical` |
 | `--no-interactive` | | Disable the interactive wizard (use flags only) |
-| `--checksum` | `-c` | Fingerprint table contents; verify values restored after rollback |
+| `--checksum` | `-c` | Fingerprint table contents; verify values restored after rollback (auto-enabled when the scratch DB totals ≤100,000 rows) |
 | `--require-rollback` | | Missing down migration is critical instead of informational |
 
 So this command:
@@ -235,32 +246,62 @@ is disposable.
   probes are implemented per engine behind `engine.Dialect`; there is no
   pretend-universal SQL.
 
-## Known limitations
+## Known limitations & tracked improvements
 
-- Verifies schema/data effects, not application logic.
-- Rollback verification compares schema plus per-table row counts; it cannot
-  restore data. `--checksum` extends this to row values via per-table
-  content fingerprints (one full scan per table — opt-in for large scratch
-  databases), but fingerprints prove multiset equality of values, not that
-  a live production restore would behave identically.
-- Scratch databases have no production workload — lock *modes* are
-  proven and observed wait times are reported, but lock contention under
-  real concurrent traffic is not reproduced.
-- Lock sampling is polling (immediate sample, then every 10ms, plus a
-  final sweep): locks held for less than one interval can be missed.
-  SQLite's probe detects that the database write lock is held, not
-  per-table lock modes; Oracle sampling needs catalog privileges
-  (`v$lock`) and is best-effort.
-- Dynamic SQL is probed when its text is a literal or a variable assigned
-  a literal earlier in the file. Computed SQL (built from variables,
-  `format()` patterns, catalog lookups) and SQL inside external
-  procedures are flagged informationally, not parsed.
-- Rewrite detection depends on each engine's storage identity being
-  readable (MySQL's tablespace id comes from `innodb_tablespaces` and is
-  best-effort; where unavailable, `ALGORITHM=` analysis still applies).
-- Covered shapes are enumerated in *What it checks*; unrecognized exotic
-  syntax may be skipped by the pre-flight probes (runtime execution and
-  catalog/row-count checks always run).
+shakedown verifies schema/data effects and lock behavior of migrations; it
+does not verify application logic. The remaining limitations are tracked
+below — each is a marked improvement item (with mitigations already in
+place), not fine print. Contributions are welcome; see
+[CONTRIBUTING.md](CONTRIBUTING.md).
+
+### Tracked improvements
+
+- **Sub-interval locks can be missed** —
+  [#1](https://github.com/mAmineChniti/shakedown/issues/1): lock sampling is
+  polling (immediate sample, then every 10ms, plus a final sweep). Locks
+  held for less than one interval can fall between polls. Mitigations in
+  place: wait times are measured per lock, Oracle waits use `v$lock.ctime`,
+  and every report carries the `lock_samples` poll count. SQLite's probe
+  detects the database write lock being held, not per-table lock modes;
+  Oracle sampling needs catalog privileges (`v$lock`) and is best-effort.
+- **No production workload in scratch databases** —
+  [#2](https://github.com/mAmineChniti/shakedown/issues/2): lock *modes* are
+  proven and rehearsal-observed wait times are reported, but contention
+  under real concurrent traffic is not reproduced. Planned: an opt-in
+  concurrent reader/writer load mode during rehearsal.
+- **Opaque dynamic SQL is flagged, not parsed** —
+  [#3](https://github.com/mAmineChniti/shakedown/issues/3): dynamic SQL is
+  probed when statically knowable (literal, assigned variable,
+  resolvable concatenation/`QUOTENAME`, resolvable `format()`). SQL
+  computed from expressions or catalog lookups, and SQL inside external
+  procedures, still produces only an informational coverage finding.
+- **Snapshot/restore drill** —
+  [#4](https://github.com/mAmineChniti/shakedown/issues/4): rollback
+  verification proves the *down migrations* restore schema (plus row
+  counts, plus values when checksummed). It cannot prove a
+  backup/restore works — planned as an opt-in snapshot + restore drill.
+- **Best-effort rewrite tokens & parser shape coverage** —
+  [#5](https://github.com/mAmineChniti/shakedown/issues/5): rewrite
+  detection depends on each engine's storage identity being readable
+  (MySQL tablespace id and Oracle segment id are best-effort and
+  privilege-dependent; where unavailable, MySQL `ALGORITHM=` analysis
+  still applies). Covered preflight shapes are enumerated in *What it
+  checks*; unrecognized exotic syntax may be skipped by the probes
+  (runtime execution and catalog/row-count checks always run).
+
+### Fundamental (by design)
+
+- **Rollback cannot un-destroy data.** If an up migration drops a column,
+  its down migration can recreate the column but not the discarded values.
+  `--checksum` (or the small-database auto-checksum) proves values are
+  back *when the down migration restores them*; it cannot resurrect what
+  was destroyed. The restore-drill enhancement above is the planned
+  complement, not a replacement.
+- **Fingerprints prove multiset equality, not live-restore equivalence.**
+  `--checksum` compares sorted per-row hashes of table contents before
+  and after rollback. That proves the same values came back (order
+  aside); it does not prove a production restore would behave
+  identically (indexes, sequences, and timing are out of scope).
 
 ## Development
 

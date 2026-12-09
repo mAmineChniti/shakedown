@@ -12,6 +12,7 @@
 - statement 1: 0 rows (`ALTER TABLE users ADD COLUMN age int`)
 - statement 2: 50000 rows (`UPDATE users SET age = age + 1 WHERE age IS NOT NULL`)
 - lock observed: `AccessExclusiveLock` on `users` (waited 0.42s)
+- lock samples: 37 polls (immediate + 10ms interval + final sweep)
 - 🔵 **rollback/info**: down migration restores the pre-migration schema (normalized schema diff is empty)
 
 **`migrations/002_drop.sql`**

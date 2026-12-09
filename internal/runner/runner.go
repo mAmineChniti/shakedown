@@ -52,7 +52,10 @@ type MigrationResult struct {
 	RowsAffected int64             `json:"rows_affected"`
 	Statements   []StatementResult `json:"statements,omitempty"`
 	Locks        []LockObservation `json:"locks,omitempty"`
-	Findings     []checks.Finding  `json:"findings,omitempty"`
+	// LockSamples is how many times the lock sampler polled while this
+	// migration ran — the sampling density behind the lock observations.
+	LockSamples int              `json:"lock_samples,omitempty"`
+	Findings    []checks.Finding `json:"findings,omitempty"`
 
 	// DownFile is the detected down-migration path, if any.
 	DownFile string `json:"down_file,omitempty"`
@@ -79,6 +82,21 @@ type Option func(*Runner)
 // were restored.
 func WithChecksum(enabled bool) Option {
 	return func(r *Runner) { r.checksum = enabled }
+}
+
+// autoChecksumMaxRows caps the total pre-migration row count at which
+// content fingerprinting enables itself even without --checksum: on
+// rehearsal-sized scratch databases the full scan is cheap, so values
+// are verified by default; opt out on huge ones by size alone (there is
+// no negative flag — the scan is skipped only above the cap).
+var autoChecksumMaxRows int64 = 100_000
+
+func totalRows(tables map[string]schema.TableInfo) int64 {
+	var n int64
+	for _, t := range tables {
+		n += t.RowCount
+	}
+	return n
 }
 
 // WithRequireRollback makes a missing down migration a critical finding
@@ -177,17 +195,19 @@ func (r *Runner) Run(ctx context.Context, files []string) ([]MigrationResult, er
 	results := make([]MigrationResult, 0, len(files))
 	befores := make([]map[string]schema.TableInfo, 0, len(files))
 	beforeFPs := make([]map[string]string, 0, len(files))
+	checksumUsed := make([]bool, 0, len(files))
 	for _, f := range files {
-		res, before, fp, err := r.applyMigration(ctx, db, samplerDB, migID, f)
+		res, before, fp, used, err := r.applyMigration(ctx, db, samplerDB, migID, f)
 		results = append(results, res)
 		befores = append(befores, before)
 		beforeFPs = append(beforeFPs, fp)
+		checksumUsed = append(checksumUsed, used)
 		if err != nil {
 			return results, err
 		}
 	}
 
-	r.verifyAllRollbacks(ctx, db, files, befores, beforeFPs, results)
+	r.verifyAllRollbacks(ctx, db, files, befores, beforeFPs, checksumUsed, results)
 
 	return results, nil
 }
@@ -196,22 +216,25 @@ func (r *Runner) Run(ctx context.Context, files []string) ([]MigrationResult, er
 // it through the one-connection runner, and returns the result plus the
 // pre-state snapshot for rollback verification. When checksum mode is on it
 // also returns content fingerprints of the pre-state.
-func (r *Runner) applyMigration(ctx context.Context, db, samplerDB *sql.DB, migID int64, file string) (MigrationResult, map[string]schema.TableInfo, map[string]string, error) {
+func (r *Runner) applyMigration(ctx context.Context, db, samplerDB *sql.DB, migID int64, file string) (MigrationResult, map[string]schema.TableInfo, map[string]string, bool, error) {
 	sqlText, err := os.ReadFile(file)
 	if err != nil {
-		return MigrationResult{}, nil, nil, err
+		return MigrationResult{}, nil, nil, false, err
 	}
 	before, err := schema.Snapshot(ctx, db, r.dialect)
 	if err != nil {
-		return MigrationResult{}, nil, nil, fmt.Errorf("pre-migration snapshot for %s: %w", file, err)
+		return MigrationResult{}, nil, nil, false, fmt.Errorf("pre-migration snapshot for %s: %w", file, err)
 	}
+	// Content verification is on when requested, or automatically when
+	// the scratch database is small enough that the full scan is cheap.
+	useChecksum := r.checksum || totalRows(before) <= autoChecksumMaxRows
 	var fp map[string]string
 	var fpErrs map[string]error
-	if r.checksum {
+	if useChecksum {
 		fp, fpErrs = schema.Fingerprints(ctx, db, r.dialect, before)
 	}
 	res := r.runOne(ctx, db, samplerDB, migID, before, file, string(sqlText))
-	if r.checksum {
+	if useChecksum {
 		keys := make([]string, 0, len(fpErrs))
 		for k := range fpErrs {
 			keys = append(keys, k)
@@ -226,17 +249,17 @@ func (r *Runner) applyMigration(ctx context.Context, db, samplerDB *sql.DB, migI
 		}
 	}
 	if res.Err != "" {
-		return res, before, fp, fmt.Errorf("migration %s failed: %s", file, res.Err)
+		return res, before, fp, useChecksum, fmt.Errorf("migration %s failed: %s", file, res.Err)
 	}
-	return res, before, fp, nil
+	return res, before, fp, useChecksum, nil
 }
 
 // verifyAllRollbacks applies down migrations in reverse order and diffs
 // each against its pre-migration snapshot. Stops at the first migration
 // without a down file, since the database can no longer be rolled back.
-func (r *Runner) verifyAllRollbacks(ctx context.Context, db *sql.DB, files []string, befores []map[string]schema.TableInfo, beforeFPs []map[string]string, results []MigrationResult) {
+func (r *Runner) verifyAllRollbacks(ctx context.Context, db *sql.DB, files []string, befores []map[string]schema.TableInfo, beforeFPs []map[string]string, checksumUsed []bool, results []MigrationResult) {
 	for i := len(files) - 1; i >= 0; i-- {
-		if !r.verifyRollback(ctx, db, files[i], befores[i], beforeFPs[i], &results[i]) {
+		if !r.verifyRollback(ctx, db, files[i], befores[i], beforeFPs[i], checksumUsed[i], &results[i]) {
 			for skipped := i - 1; skipped >= 0; skipped-- {
 				results[skipped].Rollback = append(results[skipped].Rollback, checks.Finding{
 					Check: "rollback", Severity: checks.Info,
@@ -252,7 +275,7 @@ func (r *Runner) verifyAllRollbacks(ctx context.Context, db *sql.DB, files []str
 // verifyRollback applies the paired down migration and compares both schema
 // and row counts with the pre-migration snapshot. It returns false when the
 // reverse chain cannot safely continue.
-func (r *Runner) verifyRollback(ctx context.Context, db *sql.DB, file string, before map[string]schema.TableInfo, beforeFP map[string]string, res *MigrationResult) bool {
+func (r *Runner) verifyRollback(ctx context.Context, db *sql.DB, file string, before map[string]schema.TableInfo, beforeFP map[string]string, useChecksum bool, res *MigrationResult) bool {
 	if !r.applyDownMigration(ctx, db, file, res) {
 		return false
 	}
@@ -265,7 +288,7 @@ func (r *Runner) verifyRollback(ctx context.Context, db *sql.DB, file string, be
 		return false
 	}
 	var afterFP map[string]string
-	if r.checksum {
+	if useChecksum {
 		var fpErrs map[string]error
 		afterFP, fpErrs = schema.Fingerprints(ctx, db, r.dialect, after)
 		keys := make([]string, 0, len(fpErrs))
@@ -281,7 +304,7 @@ func (r *Runner) verifyRollback(ctx context.Context, db *sql.DB, file string, be
 			})
 		}
 	}
-	r.compareRollbackState(before, after, beforeFP, afterFP, res)
+	r.compareRollbackState(before, after, beforeFP, afterFP, useChecksum, res)
 	return true
 }
 
@@ -321,7 +344,7 @@ func (r *Runner) applyDownMigration(ctx context.Context, db *sql.DB, file string
 	return true
 }
 
-func (r *Runner) compareRollbackState(before, after map[string]schema.TableInfo, beforeFP, afterFP map[string]string, res *MigrationResult) {
+func (r *Runner) compareRollbackState(before, after map[string]schema.TableInfo, beforeFP, afterFP map[string]string, useChecksum bool, res *MigrationResult) {
 	rowDiffs := schema.DiffRowCounts(before, after)
 	if len(rowDiffs) > 0 {
 		res.Rollback = append(res.Rollback, checks.Finding{
@@ -332,7 +355,7 @@ func (r *Runner) compareRollbackState(before, after map[string]schema.TableInfo,
 		})
 	}
 
-	if !r.checksum && len(rowDiffs) == 0 && len(before) > 0 {
+	if !useChecksum && len(rowDiffs) == 0 && len(before) > 0 {
 		res.Rollback = append(res.Rollback, checks.Finding{
 			Check: "rollback-data", Severity: checks.Info,
 			Message:    "row counts restored after rollback (row values not verified)",
@@ -341,7 +364,7 @@ func (r *Runner) compareRollbackState(before, after map[string]schema.TableInfo,
 		})
 	}
 
-	if r.checksum && len(beforeFP) > 0 {
+	if useChecksum && len(beforeFP) > 0 {
 		diffs := schema.DiffFingerprints(beforeFP, afterFP)
 		if len(diffs) > 0 {
 			res.Rollback = append(res.Rollback, checks.Finding{
@@ -569,6 +592,7 @@ func (r *Runner) sampleLocks(ctx context.Context, db *sql.DB, migID int64, stop 
 		if err != nil {
 			return
 		}
+		tracker.noteSample()
 		defer func() { _ = rows.Close() }()
 		for rows.Next() {
 			var rel, mode string
@@ -656,6 +680,12 @@ type lockTracker struct {
 	index     map[string]int
 }
 
+func (t *lockTracker) noteSample() {
+	t.mu.Lock()
+	t.res.LockSamples++
+	t.mu.Unlock()
+}
+
 func (t *lockTracker) record(rel, mode string, granted bool, waitHint float64) {
 	key := rel + "|" + mode
 	now := time.Now()
@@ -705,6 +735,9 @@ func (r *Runner) sampleSQLiteLocks(ctx context.Context, db *sql.DB, stop <-chan 
 	var heldIdx = -1
 
 	probe := func() {
+		mu.Lock()
+		res.LockSamples++
+		mu.Unlock()
 		_, err := db.ExecContext(ctx, "BEGIN IMMEDIATE")
 		if err != nil {
 			if !strings.Contains(strings.ToLower(err.Error()), "busy") &&

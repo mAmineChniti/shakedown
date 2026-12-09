@@ -95,8 +95,8 @@ func renderText(w io.Writer, results []runner.MigrationResult, color bool) error
 		}
 		_, _ = fmt.Fprintf(w, "%s  %s  %s\n",
 			paint(cBold, r.File, color), status,
-			paint(cDim, fmt.Sprintf("(%s, %d rows affected, %d lock observations)",
-				r.Duration.Round(1e6), r.RowsAffected, len(r.Locks)), color))
+			paint(cDim, fmt.Sprintf("(%s, %d rows affected, %d lock observations, %d lock samples)",
+				r.Duration.Round(1e6), r.RowsAffected, len(r.Locks), r.LockSamples), color))
 		if len(r.Statements) > 1 {
 			for _, s := range r.Statements {
 				line := fmt.Sprintf("    stmt %d: %d rows (%s) %s", s.Index, s.RowsAffected, s.Duration.Round(1e6), s.Preview)
@@ -191,6 +191,9 @@ func renderMarkdown(w io.Writer, results []runner.MigrationResult) error {
 				waited = fmt.Sprintf(" (waited %.2fs)", l.WaitSeconds)
 			}
 			lines = append(lines, fmt.Sprintf("- lock observed: `%s` on `%s`%s", l.Mode, l.Relation, waited))
+		}
+		if r.LockSamples > 0 {
+			lines = append(lines, fmt.Sprintf("- lock samples: %d polls (immediate + 10ms interval + final sweep)", r.LockSamples))
 		}
 		for _, f := range r.Rollback {
 			lines = append(lines, fmt.Sprintf("- %s **rollback/%s**: %s%s",

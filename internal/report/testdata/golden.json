@@ -25,6 +25,7 @@
         "wait_seconds": 0.42
       }
     ],
+    "lock_samples": 37,
     "findings": [
       {
         "check": "data-safety",

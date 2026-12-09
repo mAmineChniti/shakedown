@@ -39,7 +39,7 @@ func analyzeSQLite(t *testing.T, stmts ...string) []Finding {
 }
 
 func TestExtractDynamicSQL(t *testing.T) {
-	vars := map[string]string{"@SQL": "DROP TABLE logs"}
+	vars := map[string]string{"@SQL": "DROP TABLE logs", "V_T": "logs", "@T": "logs"}
 	cases := []struct {
 		stmt    string
 		wantIn  []string
@@ -51,8 +51,16 @@ func TestExtractDynamicSQL(t *testing.T) {
 		{`DO $$ BEGIN EXECUTE 'DELETE FROM orders'; END $$`, []string{"DELETE FROM orders"}, false},
 		{`PREPARE stmt FROM 'DELETE FROM orders WHERE id = 1'`, []string{"DELETE FROM orders WHERE id = 1"}, false},
 		{`EXECUTE IMMEDIATE 'DROP TABLE logs'`, []string{"DROP TABLE logs"}, false},
+		{`EXECUTE 'DROP TABLE ' || v_t`, []string{"DROP TABLE logs"}, false},
+		{`EXEC 'DROP TABLE ' + @t`, []string{"DROP TABLE logs"}, false},
+		{`EXECUTE 'DROP TABLE ' || QUOTENAME(v_t)`, []string{"DROP TABLE logs"}, false},
+		{`DO $$ BEGIN EXECUTE format('DROP TABLE %I', 'logs'); END $$`, []string{"DROP TABLE logs"}, false},
+		{`EXECUTE format('DELETE FROM %s WHERE id = 1', 'orders')`, []string{"DELETE FROM orders WHERE id = 1"}, false},
+		{`EXECUTE format('DROP TABLE %I', v_t)`, []string{"DROP TABLE logs"}, false},
 		{`EXECUTE prepared_stmt(1)`, nil, true},
 		{`EXEC @missing`, nil, true},
+		{`EXECUTE 'DROP TABLE ' || unknown_var`, nil, true},
+		{`EXECUTE format('DROP TABLE %I', unknown_var)`, nil, true},
 		{`SELECT 1`, nil, false},
 	}
 	for _, tc := range cases {
@@ -91,6 +99,39 @@ func TestDynamicSQLLiteralIsProbed(t *testing.T) {
 	}
 	if found[0].Statement != 1 {
 		t.Errorf("statement=%d want 1", found[0].Statement)
+	}
+}
+
+func TestScanAssignmentsAndPGDeclare(t *testing.T) {
+	vars := map[string]string{}
+	scanAssignments(`DECLARE v_sql text := 'DROP TABLE logs';`, vars)
+	if vars["V_SQL"] != "DROP TABLE logs" {
+		t.Fatalf("PG DECLARE assignment not recorded: %v", vars)
+	}
+	scanAssignments(`v_sql := 'DELETE FROM logs';`, vars)
+	if vars["V_SQL"] != "DELETE FROM logs" {
+		t.Fatalf("PL/pgSQL := assignment not recorded: %v", vars)
+	}
+	scanAssignments(`SET @sql = N'DROP TABLE logs';`, vars)
+	if vars["@SQL"] != "DROP TABLE logs" {
+		t.Fatalf("@var assignment not recorded: %v", vars)
+	}
+}
+
+func TestDynamicSQLConcatIsProbed(t *testing.T) {
+	// Variable assigned earlier in the same file resolves the concatenation.
+	findings := analyzeSQLite(t,
+		`SET @t = 'logs';`,
+		`EXEC 'DROP TABLE ' + @t`,
+	)
+	found := false
+	for _, f := range findings {
+		if f.Severity == Critical && strings.Contains(f.Message, "permanently lost") && f.Statement == 2 {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected concat dynamic DROP finding at statement 2, got %+v", findings)
 	}
 }
 
