@@ -8,7 +8,8 @@
 against a disposable database — provisioned in Docker or supplied via DSN —
 and reports what actually happened: locks held, table rewrites, rows
 affected, data-loss exposure, and whether the down migration restores the
-schema. Every finding is backed by evidence collected during the run.
+schema. Findings use live observations where available and supplement them
+with migration/catalog evidence for engine-specific checks.
 
 ## Demo
 
@@ -19,7 +20,7 @@ schema. Every finding is backed by evidence collected during the run.
 | Engine | Versions | Scratch provisioning | Lock observation | Rewrite detection |
 |---|---|---|---|---|
 | PostgreSQL | 14+ (`--version 16`, `latest`, …) | Docker `postgres:X` or DSN | `pg_locks` sampling | `relfilenode` diff |
-| MySQL / MariaDB | 8.x, 11.x (`8.4`, `mariadb:11.4`) | Docker `mysql:X`/`mariadb:X` or DSN | `performance_schema.metadata_locks` | `ALGORITHM=` analysis |
+| MySQL / MariaDB | MySQL 8.x; MariaDB 10.x/11.x (`8.4`, `mariadb:11.4`) | Docker `mysql:X`/`mariadb:X` or DSN | `performance_schema.metadata_locks` | `ALGORITHM=` analysis |
 | SQLite | any | temp file (no Docker) | — | — |
 | SQL Server | 2019/2022 (`2022-latest`) | Docker `mssql/server:X` or DSN | `sys.dm_tran_locks` | — |
 | Oracle | 23c (`23-slim-faststart`) | Docker `oracle-free:X` or DSN | — | — |
@@ -27,19 +28,29 @@ schema. Every finding is backed by evidence collected during the run.
 ## What it checks
 
 - **Lock exposure** — samples the engine's lock catalog while each
-  migration executes and reports the lock modes actually acquired.
+  migration executes and reports the lock modes observed. Very brief locks
+  can fall between samples.
 - **Table rewrites** — Postgres: a changed `relfilenode` is proof of a
   rewrite. MySQL: `ALGORITHM=COPY`/`INPLACE`/`INSTANT` clauses are analyzed
   and reported.
-- **Data safety** — live `count(*)` probes executed before each migration:
-  values discarded by `DROP COLUMN`, rows that would violate new
-  `NOT NULL`/`UNIQUE`/`CHECK`/foreign-key constraints, values that cannot
-  survive a narrowed type, and rows destroyed by `DROP`/`TRUNCATE`.
-- **Row counts** — before/after `count(*)` for every user table.
+- **Data safety** — for supported, recognized DDL, live `count(*)` probes run
+  before execution to flag values discarded by `DROP COLUMN`, rows that
+  violate supported `NOT NULL`/`UNIQUE`/`CHECK`/foreign-key changes, values
+  that cannot survive a narrowed type, and rows destroyed by `DROP`/`TRUNCATE`.
+  This is not a general SQL parser; see limitations below.
+- **Analysis coverage** — informational findings call out detected `EXEC`,
+  `EXECUTE`, `PREPARE`, or `sp_executesql` paths that static data-safety probes
+  cannot inspect.
 - **Rollback** — `NNN_name.down.sql` files are applied in reverse order and
-  the resulting schema is diffed against the pre-migration state
-  (tables, columns, indexes, constraints). Missing down migrations are
-  reported as informational, not errors.
+  the resulting schema is diffed against the pre-migration state (tables,
+  columns, indexes, and constraints where supported by the engine). It also
+  compares per-table row counts as a coarse data-restoration signal; equal
+  counts do not prove that the original values were restored. With
+  `--checksum`, shakedown additionally fingerprints every table's contents
+  before each migration and verifies after rollback that the same rows
+  (values included, order aside) are back — a down migration that deletes
+  and reinserts different values fails as critical. Missing down
+  migrations are reported as informational, not errors.
 
 ## Install
 
@@ -56,7 +67,7 @@ chmod +x shakedown_linux_amd64
 [Releases](https://github.com/mAmineChniti/shakedown/releases) and install:
 
 ```bash
-sudo dpkg -i shakedown_0.3.2_amd64.deb
+sudo dpkg -i shakedown_0.3.5_amd64.deb
 ```
 
 **Arch Linux (AUR)** — via `yay` (or any AUR helper):
@@ -74,17 +85,25 @@ go install github.com/mAmineChniti/shakedown/cmd/shakedown@latest
 Docker is required for server engines; SQLite and `--dsn` modes need
 no Docker.
 
-**Cleanup** — remove leftover scratch containers after a crash or kill:
+**Cleanup** — remove leftover scratch containers created by shakedown after a
+crash or kill. It only targets labeled containers; containers from older
+releases without the label are not matched. `--cleanup-dry-run` lists matches
+without removing them:
 
 ```bash
+shakedown --cleanup-dry-run
 shakedown cleanup
 ```
 
-**Init** — pull a container image without provisioning a database:
+**Init** — pull an engine image ahead of a run; omit the version to pull that
+engine's default image:
 
 ```bash
 shakedown init postgres 16
 shakedown init mysql 8.4
+shakedown init mysql mariadb:11.4
+shakedown init mssql 2022-latest
+shakedown init oracle 23-slim-faststart
 ```
 
 ## Usage
@@ -121,6 +140,7 @@ The flags build the **starting state** the migrations run against:
 | `--format` | `-f` | Output: `text` (default, colored), `json`, `markdown` |
 | `--min-severity` | `-m` | Lowest severity that fails the run: `info`, `warning` (default), `critical` |
 | `--no-interactive` | | Disable the interactive wizard (use flags only) |
+| `--checksum` | `-c` | Fingerprint table contents; verify values restored after rollback |
 
 So this command:
 
@@ -159,12 +179,26 @@ is respected). `--format markdown` produces a PR-ready report.
 | `1` | Findings at or above `--min-severity`, or a migration failed |
 | `2` | Tool or input error |
 
+## Troubleshooting
+
+Shakedown errors include a `Fix:` hint for common configuration, file, and
+container failures. For Docker-backed engines, verify the CLI and daemon first:
+
+```bash
+docker info
+shakedown init postgres 16
+```
+
+If a database container starts but does not become ready, inspect it with
+`docker ps -a` and `docker logs <container>`. For external databases, use a
+local scratch DSN or pass `--allow-remote-scratch` only when the remote target
+is disposable.
+
 ## Design notes
 
-- **Evidence over heuristics.** A finding is only reported when the
-  rehearsal produced observable evidence (row counts, lock catalog rows,
-  catalog diffs). Static pattern-matching is deliberately not the source
-  of truth.
+- **Evidence over heuristics.** Live catalog and row-count observations are
+  preferred where available; migration-text analysis supplements engine gaps
+  such as MySQL's `ALGORITHM=` rewrite hints.
 - **Disposable by construction.** Docker engines run in throwaway
   containers on loopback with random names/ports; teardown happens on
   exit, interrupt, and failure paths. `--dsn` hosts must be local unless
@@ -178,14 +212,23 @@ is respected). `--format markdown` produces a PR-ready report.
 ## Known limitations
 
 - Verifies schema/data effects, not application logic.
-- Rollback verification reports schema drift; it cannot undelete data.
+- Rollback verification compares schema plus per-table row counts; it cannot
+  restore data. `--checksum` extends this to row values via per-table
+  content fingerprints (one full scan per table — opt-in for large scratch
+  databases), but fingerprints prove multiset equality of values, not that
+  a live production restore would behave identically.
 - Scratch databases have no production workload — lock *modes* are
   proven, lock *wait times* are not.
-- Dynamic SQL (PL/pgSQL, `EXECUTE` strings, ORM-generated SQL) is not
-  analyzed.
+- Dynamic SQL (`EXEC`/`EXECUTE`/`PREPARE`) is not statically analyzed; detected
+  keywords produce an informational coverage finding, but generated statements
+  and SQL hidden inside external procedures are not parsed.
 - Multi-statement files report summed row counts.
 - MySQL has no `relfilenode` equivalent; rewrite risk is inferred from
   `ALGORITHM` clauses. SQLite and Oracle have no sampled lock source.
+- On SQLite, CHECK expressions are extracted from CREATE TABLE text and
+  foreign keys from `PRAGMA foreign_key_list`, so both join rollback diffs.
+  Constraints declared inline in `CREATE TABLE` are still outside the
+  complete data-safety preflight coverage.
 
 ## Development
 

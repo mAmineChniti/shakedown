@@ -45,16 +45,32 @@ type MigrationResult struct {
 
 // Runner applies migrations sequentially.
 type Runner struct {
-	eng     engine.Engine
-	dialect engine.Dialect
-	pre     []checks.PreCheck
-	post    []checks.PostCheck
+	eng      engine.Engine
+	dialect  engine.Dialect
+	pre      []checks.PreCheck
+	post     []checks.PostCheck
+	checksum bool
 }
 
-func New(eng engine.Engine) *Runner {
+// Option configures a Runner.
+type Option func(*Runner)
+
+// WithChecksum enables content fingerprinting: before each migration the
+// runner hashes every table's rows, and after the paired down migration it
+// verifies the hash matches again — proving row values (not just counts)
+// were restored.
+func WithChecksum(enabled bool) Option {
+	return func(r *Runner) { r.checksum = enabled }
+}
+
+func New(eng engine.Engine, opts ...Option) *Runner {
 	d := eng.Dialect()
 	pre, post := checks.ForDialect(d)
-	return &Runner{eng: eng, dialect: d, pre: pre, post: post}
+	r := &Runner{eng: eng, dialect: d, pre: pre, post: post}
+	for _, opt := range opts {
+		opt(r)
+	}
+	return r
 }
 
 // LoadMigrations reads .sql files from paths (files or directories),
@@ -135,63 +151,124 @@ func (r *Runner) Run(ctx context.Context, files []string) ([]MigrationResult, er
 
 	results := make([]MigrationResult, 0, len(files))
 	befores := make([]map[string]schema.TableInfo, 0, len(files))
+	beforeFPs := make([]map[string]string, 0, len(files))
 	for _, f := range files {
-		res, before, err := r.applyMigration(ctx, db, samplerDB, migID, f)
+		res, before, fp, err := r.applyMigration(ctx, db, samplerDB, migID, f)
 		results = append(results, res)
 		befores = append(befores, before)
+		beforeFPs = append(beforeFPs, fp)
 		if err != nil {
 			return results, err
 		}
 	}
 
-	r.verifyAllRollbacks(ctx, db, files, befores, results)
+	r.verifyAllRollbacks(ctx, db, files, befores, beforeFPs, results)
 
 	return results, nil
 }
 
 // applyMigration reads one migration file, snapshots the pre-state, runs
 // it through the one-connection runner, and returns the result plus the
-// pre-state snapshot for rollback verification.
-func (r *Runner) applyMigration(ctx context.Context, db, samplerDB *sql.DB, migID int64, file string) (MigrationResult, map[string]schema.TableInfo, error) {
+// pre-state snapshot for rollback verification. When checksum mode is on it
+// also returns content fingerprints of the pre-state.
+func (r *Runner) applyMigration(ctx context.Context, db, samplerDB *sql.DB, migID int64, file string) (MigrationResult, map[string]schema.TableInfo, map[string]string, error) {
 	sqlText, err := os.ReadFile(file)
 	if err != nil {
-		return MigrationResult{}, nil, err
+		return MigrationResult{}, nil, nil, err
 	}
 	before, err := schema.Snapshot(ctx, db, r.dialect)
 	if err != nil {
-		return MigrationResult{}, nil, fmt.Errorf("pre-migration snapshot for %s: %w", file, err)
+		return MigrationResult{}, nil, nil, fmt.Errorf("pre-migration snapshot for %s: %w", file, err)
+	}
+	var fp map[string]string
+	var fpErrs map[string]error
+	if r.checksum {
+		fp, fpErrs = schema.Fingerprints(ctx, db, r.dialect, before)
 	}
 	res := r.runOne(ctx, db, samplerDB, migID, before, file, string(sqlText))
-	if res.Err != "" {
-		return res, before, fmt.Errorf("migration %s failed: %s", file, res.Err)
+	if r.checksum {
+		keys := make([]string, 0, len(fpErrs))
+		for k := range fpErrs {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			res.Findings = append(res.Findings, checks.Finding{
+				Check: "rollback-data", Severity: checks.Info,
+				Message:  "content checksum skipped for table " + k,
+				Evidence: fpErrs[k].Error(),
+			})
+		}
 	}
-	return res, before, nil
+	if res.Err != "" {
+		return res, before, fp, fmt.Errorf("migration %s failed: %s", file, res.Err)
+	}
+	return res, before, fp, nil
 }
 
 // verifyAllRollbacks applies down migrations in reverse order and diffs
 // each against its pre-migration snapshot. Stops at the first migration
 // without a down file, since the database can no longer be rolled back.
-func (r *Runner) verifyAllRollbacks(ctx context.Context, db *sql.DB, files []string, befores []map[string]schema.TableInfo, results []MigrationResult) {
+func (r *Runner) verifyAllRollbacks(ctx context.Context, db *sql.DB, files []string, befores []map[string]schema.TableInfo, beforeFPs []map[string]string, results []MigrationResult) {
 	for i := len(files) - 1; i >= 0; i-- {
-		r.verifyRollback(ctx, db, files[i], befores[i], &results[i])
-		if findDownFile(files[i]) == "" {
-			break
+		if !r.verifyRollback(ctx, db, files[i], befores[i], beforeFPs[i], &results[i]) {
+			for skipped := i - 1; skipped >= 0; skipped-- {
+				results[skipped].Rollback = append(results[skipped].Rollback, checks.Finding{
+					Check: "rollback", Severity: checks.Info,
+					Message:  "rollback verification skipped because an earlier rollback could not advance the reverse chain",
+					Evidence: files[i],
+				})
+			}
+			return
 		}
 	}
 }
 
-// verifyRollback applies the down migration paired with file (if one
-// exists) and diffs the schema against the pre-migration snapshot.
-func (r *Runner) verifyRollback(ctx context.Context, db *sql.DB, file string, before map[string]schema.TableInfo, res *MigrationResult) {
+// verifyRollback applies the paired down migration and compares both schema
+// and row counts with the pre-migration snapshot. It returns false when the
+// reverse chain cannot safely continue.
+func (r *Runner) verifyRollback(ctx context.Context, db *sql.DB, file string, before map[string]schema.TableInfo, beforeFP map[string]string, res *MigrationResult) bool {
+	if !r.applyDownMigration(ctx, db, file, res) {
+		return false
+	}
+	after, err := schema.Snapshot(ctx, db, r.dialect)
+	if err != nil {
+		res.Rollback = append(res.Rollback, checks.Finding{
+			Check: "rollback", Severity: checks.Warning,
+			Message: "post-rollback snapshot failed: " + err.Error(),
+		})
+		return false
+	}
+	var afterFP map[string]string
+	if r.checksum {
+		var fpErrs map[string]error
+		afterFP, fpErrs = schema.Fingerprints(ctx, db, r.dialect, after)
+		keys := make([]string, 0, len(fpErrs))
+		for k := range fpErrs {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			res.Rollback = append(res.Rollback, checks.Finding{
+				Check: "rollback-data", Severity: checks.Info,
+				Message:  "post-rollback content checksum skipped for table " + k,
+				Evidence: fpErrs[k].Error(),
+			})
+		}
+	}
+	r.compareRollbackState(before, after, beforeFP, afterFP, res)
+	return true
+}
+
+func (r *Runner) applyDownMigration(ctx context.Context, db *sql.DB, file string, res *MigrationResult) bool {
 	down := findDownFile(file)
 	if down == "" {
 		res.Rollback = append(res.Rollback, checks.Finding{
-			Check:    "rollback",
-			Severity: checks.Info,
+			Check: "rollback", Severity: checks.Info,
 			Message:  "no down migration found; rollback not verified",
 			Evidence: "looked for " + strings.TrimSuffix(file, ".sql") + ".down.sql",
 		})
-		return
+		return false
 	}
 	res.DownFile = down
 
@@ -201,24 +278,47 @@ func (r *Runner) verifyRollback(ctx context.Context, db *sql.DB, file string, be
 			Check: "rollback", Severity: checks.Warning,
 			Message: "down migration unreadable: " + err.Error(),
 		})
-		return
+		return false
 	}
 	if _, err := execStatements(ctx, db, string(sqlText)); err != nil {
 		res.Rollback = append(res.Rollback, checks.Finding{
 			Check: "rollback", Severity: checks.Critical,
-			Message:  "down migration failed to apply",
-			Evidence: err.Error(),
+			Message: "down migration failed to apply", Evidence: err.Error(),
 		})
-		return
+		return false
 	}
-	after, err := schema.Snapshot(ctx, db, r.dialect)
-	if err != nil {
+	return true
+}
+
+func (r *Runner) compareRollbackState(before, after map[string]schema.TableInfo, beforeFP, afterFP map[string]string, res *MigrationResult) {
+	rowDiffs := schema.DiffRowCounts(before, after)
+	if len(rowDiffs) > 0 {
 		res.Rollback = append(res.Rollback, checks.Finding{
-			Check: "rollback", Severity: checks.Warning,
-			Message: "post-rollback snapshot failed: " + err.Error(),
+			Check: "rollback-data", Severity: checks.Warning,
+			Message:    fmt.Sprintf("row counts differ after rollback in %d table(s)", len(rowDiffs)),
+			Evidence:   strings.Join(rowDiffs, "; "),
+			Suggestion: "the down migration may not have restored all rows; matching row counts do not prove that the original values were restored",
 		})
-		return
 	}
+
+	if r.checksum && len(beforeFP) > 0 {
+		diffs := schema.DiffFingerprints(beforeFP, afterFP)
+		if len(diffs) > 0 {
+			res.Rollback = append(res.Rollback, checks.Finding{
+				Check: "rollback-data", Severity: checks.Critical,
+				Message:    fmt.Sprintf("table contents differ after rollback in %d table(s)", len(diffs)),
+				Evidence:   strings.Join(diffs, ", "),
+				Suggestion: "row values were not restored to their pre-migration contents; the down migration recreated different data (matching row counts alone would not have caught this)",
+			})
+		} else {
+			res.Rollback = append(res.Rollback, checks.Finding{
+				Check: "rollback-data", Severity: checks.Info,
+				Message:  "table contents restored after rollback (checksum match)",
+				Evidence: fmt.Sprintf("%d table(s) fingerprinted before and after", len(beforeFP)),
+			})
+		}
+	}
+
 	diffs := schema.Diff(before, after)
 	if len(diffs) == 0 {
 		res.Rollback = append(res.Rollback, checks.Finding{
@@ -230,10 +330,9 @@ func (r *Runner) verifyRollback(ctx context.Context, db *sql.DB, file string, be
 	}
 	res.Rollback = append(res.Rollback, checks.Finding{
 		Check: "rollback", Severity: checks.Warning,
-		Message:  fmt.Sprintf("down migration leaves %d schema difference(s)", len(diffs)),
-		Evidence: strings.Join(diffs, "; "),
-		Suggestion: "the down migration does not fully restore the prior schema; " +
-			"data already destroyed cannot be recovered",
+		Message:    fmt.Sprintf("down migration leaves %d schema difference(s)", len(diffs)),
+		Evidence:   strings.Join(diffs, "; "),
+		Suggestion: "the down migration does not fully restore the prior schema; data already destroyed cannot be recovered",
 	})
 }
 

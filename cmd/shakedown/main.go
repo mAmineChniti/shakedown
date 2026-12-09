@@ -21,6 +21,7 @@ import (
 	"golang.org/x/term"
 
 	"github.com/mAmineChniti/shakedown/internal/checks"
+	"github.com/mAmineChniti/shakedown/internal/clierr"
 	"github.com/mAmineChniti/shakedown/internal/engine"
 	"github.com/mAmineChniti/shakedown/internal/engine/mssql"
 	"github.com/mAmineChniti/shakedown/internal/engine/mysql"
@@ -33,23 +34,29 @@ import (
 )
 
 // Version is set at release time via -ldflags.
-var Version = "0.3.4"
+var Version = "0.3.5"
 
 func main() {
 	if len(os.Args) == 2 && (os.Args[1] == "--version" || os.Args[1] == "-version" || os.Args[1] == "version") {
 		fmt.Println("shakedown", Version)
 		return
 	}
-	if len(os.Args) > 2 && os.Args[1] == "init" {
-		exitCode := initCmd(os.Args[2:], os.Stdout, os.Stderr)
+	if len(os.Args) >= 2 && os.Args[1] == "init" {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		exitCode := initCmd(ctx, os.Args[2:], os.Stdout, os.Stderr)
 		os.Exit(exitCode)
 	}
 	if len(os.Args) == 2 && (os.Args[1] == "cleanup" || os.Args[1] == "--cleanup") {
-		exitCode := cleanupDocker(context.Background(), os.Stdout, os.Stderr, false)
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		exitCode := cleanupDocker(ctx, os.Stdout, os.Stderr, false)
 		os.Exit(exitCode)
 	}
 	if len(os.Args) == 2 && os.Args[1] == "--cleanup-dry-run" {
-		exitCode := cleanupDocker(context.Background(), os.Stdout, os.Stderr, true)
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		exitCode := cleanupDocker(ctx, os.Stdout, os.Stderr, true)
 		os.Exit(exitCode)
 	}
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
@@ -57,12 +64,17 @@ func main() {
 
 // prepareEngines provisions (or validates) the scratch engine and loads
 // baseline/data/synthetic rows, returning the engine on success.
-func prepareEngines(ctx context.Context, dbEngine, version, dsn string, allowRemote bool, baseline, dataDump, statsFile string, stderr io.Writer) (engine.Engine, error) {
+func prepareEngines(ctx context.Context, dbEngine, version, dsn string, allowRemote bool, baseline, dataDump, statsFile string) (engine.Engine, error) {
 	eng, err := newEngine(ctx, dbEngine, version, dsn, allowRemote)
 	if err != nil {
 		return nil, err
 	}
-	if err = engSetup(ctx, eng, baseline, dataDump, statsFile, stderr); err != nil {
+	if err = engSetup(ctx, eng, baseline, dataDump, statsFile); err != nil {
+		tctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if teardownErr := eng.Teardown(tctx); teardownErr != nil {
+			return nil, errors.Join(err, fmt.Errorf("teardown scratch database after setup failure: %w", teardownErr))
+		}
 		return nil, err
 	}
 	return eng, nil
@@ -70,7 +82,7 @@ func prepareEngines(ctx context.Context, dbEngine, version, dsn string, allowRem
 
 func run(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("shakedown", flag.ContinueOnError)
-	fs.SetOutput(stderr)
+	fs.SetOutput(io.Discard)
 	fs.Usage = func() { _, _ = fmt.Fprint(stderr, usage) }
 
 	dbEngine := fs.String("engine", "postgres", "database engine: postgres|mysql|sqlite|mssql|oracle (-e)")
@@ -83,11 +95,13 @@ func run(args []string, stdout, stderr io.Writer) int {
 	format := fs.String("format", "text", "output format: text|json|markdown (-f)")
 	minSev := fs.String("min-severity", "warning", "minimum finding severity that fails the run: info|warning|critical (-m)")
 	noInteractive := fs.Bool("no-interactive", false, "disable the interactive setup wizard (use flags only)")
+	checksum := fs.Bool("checksum", false, "verify table contents (not just row counts) are restored after rollback")
 
 	if err := fs.Parse(expandShorthands(args)); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
+		writeCLIError(stderr, err)
 		return 2
 	}
 	migArgs := fs.Args()
@@ -99,7 +113,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		var err error
 		migArgs, err = interactive(fs, stderr)
 		if err != nil {
-			_, _ = fmt.Fprintf(stderr, "shakedown: %v\n", err)
+			writeCLIError(stderr, err)
 			return 2
 		}
 		if len(migArgs) == 0 {
@@ -110,7 +124,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 
 	threshold, ok := parseSeverity(*minSev)
 	if !ok {
-		_, _ = fmt.Fprintf(stderr, "shakedown: invalid --min-severity %q (valid: info, warning, critical)\n", *minSev)
+		writeCLIError(stderr, fmt.Errorf("invalid --min-severity %q", *minSev))
+		return 2
+	}
+	if !validFormat(*format) {
+		writeCLIError(stderr, fmt.Errorf("invalid --format %q", *format))
 		return 2
 	}
 
@@ -119,33 +137,46 @@ func run(args []string, stdout, stderr io.Writer) int {
 
 	files, err := runner.LoadMigrations(migArgs)
 	if err != nil {
-		_, _ = fmt.Fprintf(stderr, "shakedown: %v\n", err)
+		writeCLIError(stderr, err)
+		return 2
+	}
+	if err := validateInputs(files, *baseline, *dataDump, *statsFile); err != nil {
+		writeCLIError(stderr, err)
 		return 2
 	}
 
-	eng, err := prepareEngines(ctx, *dbEngine, *version, *dsn, *allowRemote, *baseline, *dataDump, *statsFile, stderr)
+	eng, err := prepareEngines(ctx, *dbEngine, *version, *dsn, *allowRemote, *baseline, *dataDump, *statsFile)
 	if err != nil {
-		_, _ = fmt.Fprintf(stderr, "shakedown: %v\n", err)
+		writeCLIError(stderr, err)
 		return 2
 	}
 	defer func() {
 		tctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		_ = eng.Teardown(tctx)
+		if err := eng.Teardown(tctx); err != nil {
+			writeCLIError(stderr, fmt.Errorf("teardown scratch database: %w", err))
+		}
 	}()
 
-	r := runner.New(eng)
+	return executeMigrations(ctx, eng, files, *checksum, *format, threshold, stdout, stderr)
+}
+
+// executeMigrations runs the rehearsal, renders the report, and maps the
+// outcome to the process exit code: 2 for tool errors, 1 for a failed
+// migration or findings at/above the severity threshold, else 0.
+func executeMigrations(ctx context.Context, eng engine.Engine, files []string, checksum bool, format string, threshold checks.Severity, stdout, stderr io.Writer) int {
+	r := runner.New(eng, runner.WithChecksum(checksum))
 	results, runErr := r.Run(ctx, files)
 
-	if err := report.Render(stdout, results, *format); err != nil {
-		_, _ = fmt.Fprintf(stderr, "shakedown: render: %v\n", err)
+	if err := report.Render(stdout, results, format); err != nil {
+		writeCLIError(stderr, fmt.Errorf("render report: %w", err))
 		return 2
 	}
 
 	if runErr != nil {
 		// A failed migration is reported as a critical finding, not a
 		// tool error — exit 1, matching the severity threshold rules.
-		_, _ = fmt.Fprintf(stderr, "shakedown: %v\n", runErr)
+		writeCLIError(stderr, runErr)
 		return 1
 	}
 	if report.MaxSeverity(results).Rank() >= threshold.Rank() {
@@ -183,35 +214,30 @@ func newEngine(ctx context.Context, name, version, dsn string, allowRemote bool)
 
 // engSetup loads baseline, data dump, and synthetic rows, then tears down
 // its own connection. Called before migrations run.
-func engSetup(ctx context.Context, eng engine.Engine, baseline, dataDump, statsFile string, stderr io.Writer) error {
+func engSetup(ctx context.Context, eng engine.Engine, baseline, dataDump, statsFile string) error {
 	conn, err := eng.Connect(ctx)
 	if err != nil {
-		_, _ = fmt.Fprintf(stderr, "shakedown: connect: %v\n", err)
-		return err
+		return fmt.Errorf("connect to scratch database: %w", err)
 	}
 	defer func() { _ = conn.Close() }()
 
 	if baseline != "" {
 		if err := loadSQLFile(ctx, conn, baseline); err != nil {
-			_, _ = fmt.Fprintf(stderr, "shakedown: baseline: %v\n", err)
-			return err
+			return fmt.Errorf("load baseline %q: %w", baseline, err)
 		}
 	}
 	if dataDump != "" {
 		if err := loadSQLFile(ctx, conn, dataDump); err != nil {
-			_, _ = fmt.Fprintf(stderr, "shakedown: data dump: %v\n", err)
-			return err
+			return fmt.Errorf("load data dump %q: %w", dataDump, err)
 		}
 	}
 	if statsFile != "" {
 		stats, err := synth.LoadStats(statsFile)
 		if err != nil {
-			_, _ = fmt.Fprintf(stderr, "shakedown: stats: %v\n", err)
-			return err
+			return fmt.Errorf("read stats file %q: %w", statsFile, err)
 		}
 		if err := synth.Generate(ctx, conn, eng.Dialect(), stats); err != nil {
-			_, _ = fmt.Fprintf(stderr, "shakedown: synthetic data: %v\n", err)
-			return err
+			return fmt.Errorf("generate synthetic data: %w", err)
 		}
 	}
 	return nil
@@ -223,6 +249,59 @@ func parseSeverity(s string) (checks.Severity, bool) {
 		return checks.Severity(s), true
 	}
 	return "", false
+}
+
+func validFormat(format string) bool {
+	switch format {
+	case "text", "json", "markdown":
+		return true
+	default:
+		return false
+	}
+}
+
+func validateInputs(migrations []string, baseline, dataDump, statsFile string) error {
+	for _, path := range migrations {
+		if err := validateReadableFile(path, "migration"); err != nil {
+			return err
+		}
+	}
+	for _, input := range []struct{ label, path string }{{"baseline", baseline}, {"data dump", dataDump}} {
+		if input.path == "" {
+			continue
+		}
+		if err := validateReadableFile(input.path, input.label); err != nil {
+			return err
+		}
+	}
+	if statsFile != "" {
+		if err := validateReadableFile(statsFile, "stats"); err != nil {
+			return err
+		}
+		if _, err := synth.LoadStats(statsFile); err != nil {
+			return fmt.Errorf("invalid stats file %q: %w", statsFile, err)
+		}
+	}
+	return nil
+}
+
+func validateReadableFile(path, label string) error {
+	file, err := os.Open(path)
+	if err != nil {
+		return fmt.Errorf("open %s file %q: %w", label, path, err)
+	}
+	info, statErr := file.Stat()
+	closeErr := file.Close()
+	if statErr != nil {
+		return fmt.Errorf("inspect %s file %q: %w", label, path, statErr)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%s path %q is not a regular file", label, path)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("close %s file %q: %w", label, path, closeErr)
+	}
+	return nil
 }
 
 // loadSQLFile executes a dump file statement-by-statement so multi-
@@ -257,22 +336,30 @@ Flags:
   --format FMT           text (default), json, or markdown
   --min-severity SEV     info|warning|critical (default warning)
   --no-interactive       disable the interactive setup wizard (use flags only)
+  --checksum             verify table contents restored after rollback
+                         (content hashes, not just row counts)
 
 Examples:
   shakedown --version 16 --baseline schema.sql migrations/
   shakedown --engine mysql --version 8.4 --data dump.sql migrations/
   shakedown --engine postgres --dsn 'postgres://u:p@localhost:5432/scratch' 001_*.sql
 
+Commands:
+  shakedown init <engine> [version]  pull an engine image (version defaults per engine)
+  shakedown cleanup                 remove labeled leftover scratch containers
+  shakedown --cleanup-dry-run       list matching containers without removing them
+
 Exit codes: 0 clean, 1 findings >= --min-severity, 2 tool/input error.
 `
 
 // expandShorthands rewrites single-letter flags to their long forms:
 // -e engine, -v version, -d dsn, -b baseline, -D data, -s stats,
-// -f format, -m min-severity. Supports "-f json" and "-f=json".
+// -f format, -m min-severity, -c checksum. Supports "-f json" and "-f=json".
 func expandShorthands(args []string) []string {
 	long := map[byte]string{
 		'e': "engine", 'v': "version", 'd': "dsn", 'b': "baseline",
 		'D': "data", 's': "stats", 'f': "format", 'm': "min-severity",
+		'c': "checksum",
 	}
 	out := make([]string, 0, len(args))
 	for i := range len(args) {
@@ -403,53 +490,12 @@ func interactive(fs *flag.FlagSet, stderr io.Writer) ([]string, error) {
 	format := flagVal("format")
 	var mig string
 
-	migrationPath := func(s string) error {
-		if strings.TrimSpace(s) == "" {
-			return fmt.Errorf("choose a migration .sql file or a directory")
-		}
-		// Validate exactly what the runner will load, so an empty
-		// directory or a down-only file fails here rather than after
-		// the scratch database has been provisioned.
-		_, err := runner.LoadMigrations([]string{s})
-		return err
-	}
-	optionalFile := func(s string) error {
-		s = strings.TrimSpace(s)
-		if s == "" {
-			return nil
-		}
-		fi, err := os.Stat(s)
-		if err != nil {
-			return err
-		}
-		if fi.IsDir() {
-			return fmt.Errorf("%s is a directory; choose a file", s)
-		}
-		return nil
-	}
-	statsPath := func(s string) error {
-		if err := optionalFile(s); err != nil {
-			return err
-		}
-		if strings.TrimSpace(s) == "" {
-			return nil
-		}
-		_, err := synth.LoadStats(s)
-		return err
-	}
-
-	// Vim-style picker keys: o/l/right descend into directories,
-	// h/left/backspace go up. Enter both opens the picker and selects
-	// the highlighted file or directory; esc closes it.
-	km := huh.NewDefaultKeyMap()
-	km.FilePicker.Open = key.NewBinding(key.WithKeys("o", "l", "right", "enter"), key.WithHelp("o/→/enter", "browse / select"))
-	km.FilePicker.Select = key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "select"))
-	km.FilePicker.Close = key.NewBinding(key.WithKeys("esc"), key.WithHelp("esc", "close · h/← up"))
+	km := wizardKeyMap()
 
 	form := huh.NewForm(
 		engineVersionGroup(&eng, &ver),
-		migrationGroup(&mig, migrationPath),
-		startingStateGroup(&base, &data, &stats, optionalFile, optionalFile, statsPath),
+		migrationGroup(&mig, validateMigrationPath),
+		startingStateGroup(&base, &data, &stats, validateOptionalFile, validateOptionalFile, validateStatsPath),
 		reportGroup(&format),
 	).WithKeyMap(km).
 		WithOutput(stderr)
@@ -462,6 +508,61 @@ func interactive(fs *flag.FlagSet, stderr io.Writer) ([]string, error) {
 		return nil, fmt.Errorf("setup wizard: %w", err)
 	}
 
+	if err := applyWizardValues(fs, eng, ver, base, data, stats, format); err != nil {
+		return nil, err
+	}
+	return []string{mig}, nil
+}
+
+// validateMigrationPath validates exactly what the runner will load, so an
+// empty directory or a down-only file fails in the wizard rather than after
+// the scratch database has been provisioned.
+func validateMigrationPath(s string) error {
+	if strings.TrimSpace(s) == "" {
+		return fmt.Errorf("choose a migration .sql file or a directory")
+	}
+	_, err := runner.LoadMigrations([]string{s})
+	return err
+}
+
+func validateOptionalFile(s string) error {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return nil
+	}
+	fi, err := os.Stat(s)
+	if err != nil {
+		return err
+	}
+	if fi.IsDir() {
+		return fmt.Errorf("%s is a directory; choose a file", s)
+	}
+	return nil
+}
+
+func validateStatsPath(s string) error {
+	if err := validateOptionalFile(s); err != nil {
+		return err
+	}
+	if strings.TrimSpace(s) == "" {
+		return nil
+	}
+	_, err := synth.LoadStats(s)
+	return err
+}
+
+// wizardKeyMap returns picker keys with vim-style navigation: o/l/right
+// descend into directories, h/left/backspace go up. Enter both opens the
+// picker and selects the highlighted file or directory; esc closes it.
+func wizardKeyMap() *huh.KeyMap {
+	km := huh.NewDefaultKeyMap()
+	km.FilePicker.Open = key.NewBinding(key.WithKeys("o", "l", "right", "enter"), key.WithHelp("o/→/enter", "browse / select"))
+	km.FilePicker.Select = key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "select"))
+	km.FilePicker.Close = key.NewBinding(key.WithKeys("esc"), key.WithHelp("esc", "close · h/← up"))
+	return km
+}
+
+func applyWizardValues(fs *flag.FlagSet, eng, ver, base, data, stats, format string) error {
 	for _, flagValue := range []struct{ name, value string }{
 		{"engine", eng},
 		{"version", ver},
@@ -471,10 +572,10 @@ func interactive(fs *flag.FlagSet, stderr io.Writer) ([]string, error) {
 		{"format", format},
 	} {
 		if err := fs.Set(flagValue.name, flagValue.value); err != nil {
-			return nil, fmt.Errorf("apply wizard value for --%s: %w", flagValue.name, err)
+			return fmt.Errorf("apply wizard value for --%s: %w", flagValue.name, err)
 		}
 	}
-	return []string{mig}, nil
+	return nil
 }
 
 // cleanupDocker removes any leftover shakedown-* scratch containers.
@@ -482,9 +583,9 @@ func interactive(fs *flag.FlagSet, stderr io.Writer) ([]string, error) {
 // set it only lists what would be removed.
 func cleanupDocker(ctx context.Context, stdout, stderr io.Writer, dryRun bool) int {
 	args := []string{"ps", "-aq", "--filter", "label=shakedown=true"}
-	out, err := exec.CommandContext(ctx, "docker", args...).Output()
+	out, err := exec.CommandContext(ctx, "docker", args...).CombinedOutput()
 	if err != nil {
-		_, _ = fmt.Fprintf(stderr, "shakedown: docker: %v\n", err)
+		writeCLIError(stderr, fmt.Errorf("docker ps for leftover containers: %w: %s", err, strings.TrimSpace(string(out))))
 		return 2
 	}
 	ids := strings.Fields(string(out))
@@ -498,11 +599,16 @@ func cleanupDocker(ctx context.Context, stdout, stderr io.Writer, dryRun bool) i
 	}
 	args = append([]string{"rm", "-f"}, ids...)
 	if o, err := exec.CommandContext(ctx, "docker", args...).CombinedOutput(); err != nil {
-		_, _ = fmt.Fprintf(stderr, "shakedown: docker rm: %v\n%s", err, o)
+		writeCLIError(stderr, fmt.Errorf("docker rm leftover containers: %w: %s", err, strings.TrimSpace(string(o))))
 		return 2
 	}
 	_, _ = fmt.Fprintf(stdout, "removed %d leftover shakedown container(s)\n", len(ids))
 	return 0
+}
+
+// writeCLIError is the single rendering path for command-line errors.
+func writeCLIError(w io.Writer, err error) {
+	_, _ = fmt.Fprintln(w, clierr.Format(err))
 }
 
 // initImage maps an engine name plus version to a container image tag.
@@ -510,8 +616,14 @@ func cleanupDocker(ctx context.Context, stdout, stderr io.Writer, dryRun bool) i
 func initImage(engineName, version string) string {
 	switch engineName {
 	case "postgres":
+		if version == "" {
+			version = "16"
+		}
 		return "postgres:" + version
 	case "mysql":
+		if version == "" {
+			version = "8.4"
+		}
 		if strings.HasPrefix(version, "mariadb") {
 			v := strings.TrimPrefix(strings.TrimPrefix(version, "mariadb"), ":")
 			if v == "" {
@@ -526,10 +638,19 @@ func initImage(engineName, version string) string {
 			}
 			return "mysql:" + v
 		}
+		if strings.HasPrefix(version, "11") || strings.HasPrefix(version, "10.") {
+			return "mariadb:" + version
+		}
 		return "mysql:" + version
 	case "mssql":
+		if version == "" {
+			version = "2022-latest"
+		}
 		return "mcr.microsoft.com/mssql/server:" + version
 	case "oracle":
+		if version == "" {
+			version = "23-slim-faststart"
+		}
 		return "gvenzl/oracle-free:" + version
 	case "sqlite":
 		return ""
@@ -540,20 +661,27 @@ func initImage(engineName, version string) string {
 
 // initCmd implements the `shakedown init <engine> <version>` command: it
 // pulls the requested container image without provisioning a database.
-func initCmd(args []string, stdout, stderr io.Writer) int {
-	if len(args) < 2 {
-		_, _ = fmt.Fprintf(stderr, "shakedown: usage: shakedown init <engine> <version> (e.g. shakedown init postgres 16)\n")
+func initCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	if len(args) < 1 || len(args) > 2 {
+		_, _ = fmt.Fprintln(stderr, "Usage: shakedown init <engine> [version] (e.g. shakedown init postgres 16; omit version for the default)")
 		return 2
 	}
-	engineName, version := args[0], args[1]
+	engineName, version := args[0], ""
+	if len(args) == 2 {
+		version = args[1]
+	}
 	image := initImage(engineName, version)
-	if image == "" {
-		_, _ = fmt.Fprintf(stderr, "shakedown: init: engine %q does not use a container image (supported: postgres, mysql, sqlite, mssql, oracle)\n", engineName)
+	if engineName == "sqlite" {
+		writeCLIError(stderr, fmt.Errorf("SQLite does not use a container image; no init or Docker pull is required"))
 		return 2
 	}
-	out, err := exec.CommandContext(context.Background(), "docker", "pull", image).CombinedOutput()
+	if image == "" {
+		writeCLIError(stderr, fmt.Errorf("unknown engine %q for init (supported container engines: postgres, mysql, mssql, oracle)", engineName))
+		return 2
+	}
+	out, err := exec.CommandContext(ctx, "docker", "pull", image).CombinedOutput()
 	if err != nil {
-		_, _ = fmt.Fprintf(stderr, "shakedown: init: docker pull %s failed: %v\n%s\nFix: check the Docker daemon, then run: docker pull %s\n", image, err, out, image)
+		writeCLIError(stderr, fmt.Errorf("docker pull %s failed: %w\n%s", image, err, strings.TrimSpace(string(out))))
 		return 2
 	}
 	_, _ = fmt.Fprintf(stdout, "shakedown: pulled %s\n", image)

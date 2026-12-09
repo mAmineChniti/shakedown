@@ -6,12 +6,8 @@ import (
 	"strings"
 )
 
-// Diff compares two snapshots and returns human-readable differences.
-// It covers tables, columns/types, indexes, and constraints — the schema
-// surface a
-// rollback is expected to restore. Row counts are intentionally excluded:
-// a rollback cannot undelete data, and data differences are reported by
-// the row-count check instead.
+// Diff compares two snapshots and returns human-readable schema differences.
+// Row-count changes are intentionally handled separately by DiffRowCounts.
 func Diff(before, after map[string]TableInfo) []string {
 	var diffs []string
 
@@ -29,6 +25,25 @@ func Diff(before, after map[string]TableInfo) []string {
 		diffs = append(diffs, diffTable(key, b, a)...)
 	}
 	sort.Strings(diffs)
+	return diffs
+}
+
+func DiffRowCounts(before, after map[string]TableInfo) []string {
+	keys := make([]string, 0, len(before))
+	for key := range before {
+		if _, ok := after[key]; ok {
+			keys = append(keys, key)
+		}
+	}
+	sort.Strings(keys)
+
+	var diffs []string
+	for _, key := range keys {
+		b, a := before[key].RowCount, after[key].RowCount
+		if b != a {
+			diffs = append(diffs, fmt.Sprintf("%s row count changed: %d -> %d", key, b, a))
+		}
+	}
 	return diffs
 }
 

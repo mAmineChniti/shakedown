@@ -51,10 +51,20 @@ func LoadStats(path string) (map[string]int64, error) {
 // (parent tables need enough rows for child references).
 func Generate(ctx context.Context, db *sql.DB, dialect engine.Dialect, stats map[string]int64) error {
 	names := make([]string, 0, len(stats))
-	for t := range stats {
+	var maxRows int64
+	for t, count := range stats {
 		names = append(names, t)
+		if count > maxRows {
+			maxRows = count
+		}
 	}
 	sort.Strings(names)
+	if dialect == engine.MySQL && maxRows > 0 {
+		db.SetMaxOpenConns(1) // retain the session recursion setting across statements
+		if err := configureMySQLRecursion(ctx, db, maxRows); err != nil {
+			return fmt.Errorf("configure MySQL synthetic row generation: %w", err)
+		}
+	}
 	for _, table := range names {
 		if stats[table] == 0 {
 			continue
@@ -74,46 +84,21 @@ type column struct {
 	extra    string
 }
 
-func generateTable(ctx context.Context, db *sql.DB, d engine.Dialect, table string, rows int64) error {
-	var colQuery string
-	switch d {
-	case engine.MySQL:
-		colQuery = `
-			SELECT column_name, data_type, COALESCE(column_default, ''),
-			       CASE WHEN extra LIKE '%auto_increment%' THEN 'YES' ELSE '' END,
-			       COALESCE(extra, '')
-			FROM information_schema.columns
-			WHERE table_schema = DATABASE() AND table_name = '` + strings.ReplaceAll(table, "'", "''") + `'
-			ORDER BY ordinal_position`
-	case engine.SQLite:
-		colQuery = `SELECT name, type, COALESCE(dflt_value, ''), '', CAST(pk AS TEXT)
-			FROM pragma_table_info('` + strings.ReplaceAll(table, "'", "''") + `')`
-	case engine.Oracle:
-		colQuery = `
-			SELECT column_name, data_type, COALESCE(TO_CHAR(data_default), ''),
-			       CASE WHEN identity_column = 'YES' THEN 'YES' ELSE '' END, ''
-			FROM user_tab_columns
-			WHERE table_name = '` + strings.ReplaceAll(strings.ToUpper(table), "'", "''") + `'
-			ORDER BY column_id`
-	case engine.MSSQL:
-		colQuery = `
-			SELECT c.name, ty.name, '',
-			       CASE WHEN c.is_identity = 1 THEN 'YES' ELSE '' END, ''
-			FROM sys.columns c
-			JOIN sys.tables t ON t.object_id = c.object_id
-			JOIN sys.schemas s ON s.schema_id = t.schema_id
-			JOIN sys.types ty ON ty.user_type_id = c.user_type_id
-			WHERE t.is_ms_shipped = 0 AND s.name = SCHEMA_NAME() AND t.name = '` +
-			strings.ReplaceAll(table, "'", "''") + `'
-			ORDER BY c.column_id`
-	default:
-		colQuery = `
-			SELECT column_name, data_type, COALESCE(column_default, ''), is_identity, ''
-			FROM information_schema.columns
-			WHERE table_schema = current_schema() AND table_name = '` + strings.ReplaceAll(table, "'", "''") + `'
-			ORDER BY ordinal_position`
+func configureMySQLRecursion(ctx context.Context, db *sql.DB, rows int64) error {
+	var version string
+	if err := db.QueryRowContext(ctx, "SELECT VERSION()").Scan(&version); err != nil {
+		return err
 	}
-	rowsQ, err := db.QueryContext(ctx, colQuery)
+	setting := "cte_max_recursion_depth"
+	if strings.Contains(strings.ToLower(version), "mariadb") {
+		setting = "max_recursive_iterations"
+	}
+	_, err := db.ExecContext(ctx, fmt.Sprintf("SET SESSION %s = %d", setting, rows))
+	return err
+}
+
+func generateTable(ctx context.Context, db *sql.DB, d engine.Dialect, table string, rows int64) error {
+	rowsQ, err := db.QueryContext(ctx, columnQuery(d, table))
 	if err != nil {
 		return err
 	}
@@ -152,27 +137,83 @@ func generateTable(ctx context.Context, db *sql.DB, d engine.Dialect, table stri
 		exprs = append(exprs, valueExpr(d, c.name, c.typ))
 	}
 
-	var sqlText string
-	switch d {
-	case engine.MySQL:
-		sqlText = fmt.Sprintf(
-			"INSERT INTO %s (%s) SELECT %s FROM (WITH RECURSIVE seq(g) AS (SELECT 1 UNION ALL SELECT g+1 FROM seq WHERE g < %d) SELECT g FROM seq) nums",
-			qi(table), strings.Join(names, ", "), strings.Join(exprs, ", "), rows)
-	case engine.SQLite:
-		sqlText = fmt.Sprintf(
-			"WITH RECURSIVE seq(g) AS (SELECT 1 UNION ALL SELECT g+1 FROM seq WHERE g < %d) INSERT INTO %s (%s) SELECT %s FROM seq",
-			rows+1, qi(table), strings.Join(names, ", "), strings.Join(exprs, ", "))
-	case engine.Oracle:
-		sqlText = fmt.Sprintf(
-			"INSERT INTO %s (%s) SELECT %s FROM (SELECT LEVEL AS g FROM dual CONNECT BY LEVEL <= %d)",
-			qi(table), strings.Join(names, ", "), strings.Join(exprs, ", "), rows)
-	default:
-		sqlText = fmt.Sprintf(
-			"INSERT INTO %s (%s) SELECT %s FROM generate_series(1, %d) g",
-			qi(table), strings.Join(names, ", "), strings.Join(exprs, ", "), rows)
-	}
+	sqlText := buildInsertSQL(d, table, names, exprs, rows)
 	_, err = db.ExecContext(ctx, sqlText)
 	return err
+}
+
+// buildInsertSQL renders the bulk-insert statement for a dialect using a
+// recursive/series row generator aliased g, which valueExpr builds on.
+func buildInsertSQL(d engine.Dialect, table string, names, exprs []string, rows int64) string {
+	qi := func(s string) string { return engine.QuoteIdent(d, s) }
+	cols := strings.Join(names, ", ")
+	vals := strings.Join(exprs, ", ")
+	switch d {
+	case engine.MySQL:
+		return fmt.Sprintf(
+			"INSERT INTO %s (%s) SELECT %s FROM (WITH RECURSIVE seq(g) AS (SELECT 1 UNION ALL SELECT g+1 FROM seq WHERE g < %d) SELECT g FROM seq) nums",
+			qi(table), cols, vals, rows)
+	case engine.SQLite:
+		return fmt.Sprintf(
+			"WITH RECURSIVE seq(g) AS (SELECT 1 UNION ALL SELECT g+1 FROM seq WHERE g < %d) INSERT INTO %s (%s) SELECT %s FROM seq",
+			rows, qi(table), cols, vals)
+	case engine.MSSQL:
+		return fmt.Sprintf(
+			";WITH seq(g) AS (SELECT 1 UNION ALL SELECT g+1 FROM seq WHERE g < %d) INSERT INTO %s (%s) SELECT %s FROM seq OPTION (MAXRECURSION 0)",
+			rows, qi(table), cols, vals)
+	case engine.Oracle:
+		return fmt.Sprintf(
+			"INSERT INTO %s (%s) SELECT %s FROM (SELECT LEVEL AS g FROM dual CONNECT BY LEVEL <= %d)",
+			qi(table), cols, vals, rows)
+	default:
+		return fmt.Sprintf(
+			"INSERT INTO %s (%s) SELECT %s FROM generate_series(1, %d) g",
+			qi(table), cols, vals, rows)
+	}
+}
+
+// columnQuery returns the per-dialect introspection query listing a
+// table's insertable columns as (name, type, default, identity, extra).
+func columnQuery(d engine.Dialect, table string) string {
+	var colQuery string
+	switch d {
+	case engine.MySQL:
+		colQuery = `
+		SELECT column_name, data_type, COALESCE(column_default, ''),
+		       CASE WHEN extra LIKE '%auto_increment%' THEN 'YES' ELSE '' END,
+		       COALESCE(extra, '')
+		FROM information_schema.columns
+		WHERE table_schema = DATABASE() AND table_name = '` + strings.ReplaceAll(table, "'", "''") + `'
+		ORDER BY ordinal_position`
+	case engine.SQLite:
+		colQuery = `SELECT name, type, COALESCE(dflt_value, ''), '', CAST(pk AS TEXT)
+		FROM pragma_table_info('` + strings.ReplaceAll(table, "'", "''") + `')`
+	case engine.Oracle:
+		colQuery = `
+		SELECT column_name, data_type, COALESCE(TO_CHAR(data_default), ''),
+		       CASE WHEN identity_column = 'YES' THEN 'YES' ELSE '' END, ''
+		FROM user_tab_columns
+		WHERE table_name = '` + strings.ReplaceAll(strings.ToUpper(table), "'", "''") + `'
+		ORDER BY column_id`
+	case engine.MSSQL:
+		colQuery = `
+		SELECT c.name, ty.name, '',
+		       CASE WHEN c.is_identity = 1 THEN 'YES' ELSE '' END, ''
+		FROM sys.columns c
+		JOIN sys.tables t ON t.object_id = c.object_id
+		JOIN sys.schemas s ON s.schema_id = t.schema_id
+		JOIN sys.types ty ON ty.user_type_id = c.user_type_id
+		WHERE t.is_ms_shipped = 0 AND s.name = SCHEMA_NAME() AND t.name = '` +
+			strings.ReplaceAll(table, "'", "''") + `'
+		ORDER BY c.column_id`
+	default:
+		colQuery = `
+		SELECT column_name, data_type, COALESCE(column_default, ''), is_identity, ''
+		FROM information_schema.columns
+		WHERE table_schema = current_schema() AND table_name = '` + strings.ReplaceAll(table, "'", "''") + `'
+		ORDER BY ordinal_position`
+	}
+	return colQuery
 }
 
 // valueExpr maps a column to a deterministic expression over g.

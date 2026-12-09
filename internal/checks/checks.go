@@ -33,8 +33,8 @@ func (s Severity) Rank() int {
 	return 0
 }
 
-// Finding is a single verified observation. Evidence must come from the
-// actual run — never from static guesswork alone.
+// Finding is a verified observation or an explicit analysis-coverage note.
+// Evidence identifies the probe/catalog result or migration token that supports it.
 type Finding struct {
 	Check      string   `json:"check"`
 	Severity   Severity `json:"severity"`
@@ -64,7 +64,7 @@ type PostCheck interface {
 
 // ForDialect returns the default check pipeline for an engine.
 func ForDialect(d engine.Dialect) (pre []PreCheck, post []PostCheck) {
-	pre = []PreCheck{DataSafety{Dialect: d}}
+	pre = []PreCheck{DataSafety{Dialect: d}, DynamicSQLCoverageCheck{}}
 	post = []PostCheck{RowCountCheck{}}
 	if d == engine.Postgres {
 		// relfilenode gives Postgres a definitive rewrite signal; MySQL

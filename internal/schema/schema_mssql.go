@@ -8,11 +8,30 @@ import (
 	"strings"
 )
 
-// snapshotMSSQL reads sys catalogs for user tables in all non-system
-// schemas.
-func snapshotMSSQL(ctx context.Context, db *sql.DB) (map[string]TableInfo, error) {
-	out := map[string]TableInfo{}
+type mssqlTableKey struct{ schema, name string }
 
+// snapshotMSSQL assembles sys-catalog state from focused readers.
+func snapshotMSSQL(ctx context.Context, db *sql.DB) (map[string]TableInfo, error) {
+	infos, err := mssqlTables(ctx, db)
+	if err != nil {
+		return nil, err
+	}
+	if len(infos) == 0 {
+		return map[string]TableInfo{}, nil
+	}
+	if err := mssqlColumns(ctx, db, infos); err != nil {
+		return nil, err
+	}
+	if err := mssqlIndexes(ctx, db, infos); err != nil {
+		return nil, err
+	}
+	if err := mssqlConstraints(ctx, db, infos); err != nil {
+		return nil, err
+	}
+	return mssqlRowCounts(ctx, db, infos)
+}
+
+func mssqlTables(ctx context.Context, db *sql.DB) (map[mssqlTableKey]*TableInfo, error) {
 	rows, err := db.QueryContext(ctx, `
 		SELECT s.name, t.name
 		FROM sys.tables t
@@ -22,31 +41,26 @@ func snapshotMSSQL(ctx context.Context, db *sql.DB) (map[string]TableInfo, error
 	if err != nil {
 		return nil, err
 	}
-	type key struct{ schema, name string }
-	infos := map[key]*TableInfo{}
+	defer func() { _ = rows.Close() }()
+	infos := map[mssqlTableKey]*TableInfo{}
 	for rows.Next() {
-		var k key
-		if err := rows.Scan(&k.schema, &k.name); err != nil {
-			_ = rows.Close()
+		var key mssqlTableKey
+		if err := rows.Scan(&key.schema, &key.name); err != nil {
 			return nil, err
 		}
-		infos[k] = &TableInfo{
-			Name:        k.name,
-			Schema:      k.schema,
-			Columns:     map[string]string{},
-			Indexes:     map[string]string{},
-			Constraints: map[string]string{},
+		infos[key] = &TableInfo{
+			Name: key.name, Schema: key.schema, Columns: map[string]string{},
+			Indexes: map[string]string{}, Constraints: map[string]string{},
 		}
 	}
-	_ = rows.Close()
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	if len(infos) == 0 {
-		return out, nil
-	}
+	return infos, nil
+}
 
-	colRows, err := db.QueryContext(ctx, `
+func mssqlColumns(ctx context.Context, db *sql.DB, infos map[mssqlTableKey]*TableInfo) error {
+	rows, err := db.QueryContext(ctx, `
 		SELECT s.name, t.name, c.name,
 		       ty.name + CASE WHEN c.max_length > 0 AND ty.name IN ('varchar','nvarchar','char','nchar','varbinary','binary')
 		                     THEN '(' + CAST(c.max_length AS varchar) + ')'
@@ -60,49 +74,53 @@ func snapshotMSSQL(ctx context.Context, db *sql.DB) (map[string]TableInfo, error
 		WHERE t.is_ms_shipped = 0
 		  AND s.name NOT IN ('sys', 'INFORMATION_SCHEMA')`)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	defer func() { _ = colRows.Close() }()
-	for colRows.Next() {
-		var s, t, col, typ string
-		if err := colRows.Scan(&s, &t, &col, &typ); err != nil {
-			return nil, err
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var schemaName, tableName, column, typ string
+		if err := rows.Scan(&schemaName, &tableName, &column, &typ); err != nil {
+			return err
 		}
-		if ti, ok := infos[key{s, t}]; ok {
-			ti.Columns[col] = typ
+		if info, ok := infos[mssqlTableKey{schemaName, tableName}]; ok {
+			info.Columns[column] = typ
 		}
 	}
-	if err := colRows.Err(); err != nil {
-		return nil, err
-	}
+	return rows.Err()
+}
 
-	idxRows, err := db.QueryContext(ctx, `
+func mssqlIndexes(ctx context.Context, db *sql.DB, infos map[mssqlTableKey]*TableInfo) error {
+	rows, err := db.QueryContext(ctx, `
 		SELECT s.name, t.name, i.name,
-		       CASE WHEN i.is_unique = 1 THEN 'UNIQUE INDEX' ELSE 'INDEX' END +
-		       ' (' + i.name + ') ON ' + s.name + '.' + t.name
+		       CASE WHEN i.is_unique = 1 THEN 'UNIQUE ' ELSE '' END + i.type_desc +
+		       ' (' + STRING_AGG(c.name, N',') WITHIN GROUP (ORDER BY ic.index_column_id) + ')' +
+		       COALESCE(' WHERE ' + i.filter_definition, '')
 		FROM sys.indexes i
 		JOIN sys.tables t ON t.object_id = i.object_id
 		JOIN sys.schemas s ON s.schema_id = t.schema_id
-		WHERE t.is_ms_shipped = 0 AND i.name IS NOT NULL
-		  AND s.name NOT IN ('sys', 'INFORMATION_SCHEMA')`)
+		JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
+		JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
+		WHERE t.is_ms_shipped = 0 AND i.name IS NOT NULL AND i.is_hypothetical = 0
+		  AND s.name NOT IN ('sys', 'INFORMATION_SCHEMA')
+		GROUP BY s.name, t.name, i.name, i.is_unique, i.type_desc, i.filter_definition`)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	defer func() { _ = idxRows.Close() }()
-	for idxRows.Next() {
-		var s, t, name, def string
-		if err := idxRows.Scan(&s, &t, &name, &def); err != nil {
-			return nil, err
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var schemaName, tableName, name, definition string
+		if err := rows.Scan(&schemaName, &tableName, &name, &definition); err != nil {
+			return err
 		}
-		if ti, ok := infos[key{s, t}]; ok {
-			ti.Indexes[name] = def
+		if info, ok := infos[mssqlTableKey{schemaName, tableName}]; ok {
+			info.Indexes[name] = definition
 		}
 	}
-	if err := idxRows.Err(); err != nil {
-		return nil, err
-	}
+	return rows.Err()
+}
 
-	conRows, err := db.QueryContext(ctx, `
+func mssqlConstraints(ctx context.Context, db *sql.DB, infos map[mssqlTableKey]*TableInfo) error {
+	rows, err := db.QueryContext(ctx, `
 		SELECT s.name, t.name, kc.name, kc.type_desc
 		FROM sys.key_constraints kc
 		JOIN sys.tables t ON t.object_id = kc.parent_object_id
@@ -110,25 +128,89 @@ func snapshotMSSQL(ctx context.Context, db *sql.DB) (map[string]TableInfo, error
 		WHERE t.is_ms_shipped = 0
 		  AND s.name NOT IN ('sys', 'INFORMATION_SCHEMA')`)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	defer func() { _ = conRows.Close() }()
-	for conRows.Next() {
-		var s, t, name, typ string
-		if err := conRows.Scan(&s, &t, &name, &typ); err != nil {
-			return nil, err
+	for rows.Next() {
+		var schemaName, tableName, name, typ string
+		if err := rows.Scan(&schemaName, &tableName, &name, &typ); err != nil {
+			_ = rows.Close()
+			return err
 		}
-		if ti, ok := infos[key{s, t}]; ok {
-			ti.Constraints[name] = typ
+		if info, ok := infos[mssqlTableKey{schemaName, tableName}]; ok {
+			info.Constraints[name] = typ
 		}
 	}
-	if err := conRows.Err(); err != nil {
-		return nil, err
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
 	}
 
-	keys := make([]key, 0, len(infos))
-	for k := range infos {
-		keys = append(keys, k)
+	rows, err = db.QueryContext(ctx, `
+		SELECT s.name, t.name, f.name,
+		       'FOREIGN KEY (' + STRING_AGG(pc.name, N',') WITHIN GROUP (ORDER BY fkc.constraint_column_id) +
+		       ') REFERENCES ' + rs.name + '.' + rt.name + ' (' +
+		       STRING_AGG(rc.name, N',') WITHIN GROUP (ORDER BY fkc.constraint_column_id) + ')'
+		FROM sys.foreign_keys f
+		JOIN sys.tables t ON t.object_id = f.parent_object_id
+		JOIN sys.schemas s ON s.schema_id = t.schema_id
+		JOIN sys.foreign_key_columns fkc ON fkc.constraint_object_id = f.object_id
+		JOIN sys.columns pc ON pc.object_id = fkc.parent_object_id AND pc.column_id = fkc.parent_column_id
+		JOIN sys.tables rt ON rt.object_id = fkc.referenced_object_id
+		JOIN sys.schemas rs ON rs.schema_id = rt.schema_id
+		JOIN sys.columns rc ON rc.object_id = fkc.referenced_object_id AND rc.column_id = fkc.referenced_column_id
+		WHERE t.is_ms_shipped = 0 AND s.name NOT IN ('sys', 'INFORMATION_SCHEMA')
+		GROUP BY s.name, t.name, f.name, rs.name, rt.name`)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var schemaName, tableName, name, definition string
+		if err := rows.Scan(&schemaName, &tableName, &name, &definition); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		if info, ok := infos[mssqlTableKey{schemaName, tableName}]; ok {
+			info.Constraints[name] = definition
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+
+	rows, err = db.QueryContext(ctx, `
+		SELECT s.name, t.name, cc.name,
+		       'CHECK ' + cc.definition + CASE WHEN cc.is_disabled = 1 THEN ' DISABLED' ELSE '' END
+		FROM sys.check_constraints cc
+		JOIN sys.tables t ON t.object_id = cc.parent_object_id
+		JOIN sys.schemas s ON s.schema_id = t.schema_id
+		WHERE t.is_ms_shipped = 0 AND s.name NOT IN ('sys', 'INFORMATION_SCHEMA')`)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var schemaName, tableName, name, definition string
+		if err := rows.Scan(&schemaName, &tableName, &name, &definition); err != nil {
+			return err
+		}
+		if info, ok := infos[mssqlTableKey{schemaName, tableName}]; ok {
+			info.Constraints[name] = definition
+		}
+	}
+	return rows.Err()
+}
+
+func mssqlRowCounts(ctx context.Context, db *sql.DB, infos map[mssqlTableKey]*TableInfo) (map[string]TableInfo, error) {
+	keys := make([]mssqlTableKey, 0, len(infos))
+	for key := range infos {
+		keys = append(keys, key)
 	}
 	sort.Slice(keys, func(i, j int) bool {
 		if keys[i].schema != keys[j].schema {
@@ -136,19 +218,18 @@ func snapshotMSSQL(ctx context.Context, db *sql.DB) (map[string]TableInfo, error
 		}
 		return keys[i].name < keys[j].name
 	})
-	for _, k := range keys {
-		ti := infos[k]
-		var n int64
-		if err := db.QueryRowContext(ctx,
-			fmt.Sprintf("SELECT count(*) FROM %s.%s", qbr(k.schema), qbr(k.name))).Scan(&n); err != nil {
-			return nil, fmt.Errorf("count %s.%s: %w", k.schema, k.name, err)
+	out := make(map[string]TableInfo, len(keys))
+	for _, key := range keys {
+		var count int64
+		query := fmt.Sprintf("SELECT count(*) FROM %s.%s", qbr(key.schema), qbr(key.name))
+		if err := db.QueryRowContext(ctx, query).Scan(&count); err != nil {
+			return nil, fmt.Errorf("count %s.%s: %w", key.schema, key.name, err)
 		}
-		ti.RowCount = n
-		out[k.schema+"."+k.name] = *ti
+		info := infos[key]
+		info.RowCount = count
+		out[key.schema+"."+key.name] = *info
 	}
 	return out, nil
 }
 
 func qbr(s string) string { return "[" + strings.ReplaceAll(s, "]", "]]") + "]" }
-
-var _ = strings.TrimSpace // keep strings import if unused later

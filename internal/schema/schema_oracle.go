@@ -8,117 +8,138 @@ import (
 	"strings"
 )
 
-// snapshotOracle reads USER_TABLES/USER_TAB_COLUMNS and indexes/constraints.
+// snapshotOracle assembles user-schema state using focused catalog readers.
 func snapshotOracle(ctx context.Context, db *sql.DB) (map[string]TableInfo, error) {
-	out := map[string]TableInfo{}
-
-	rows, err := db.QueryContext(ctx, `
-		SELECT table_name FROM user_tables
-		WHERE table_name NOT LIKE '%$%'`) // exclude Oracle internal MVIEW$_* objects
+	names, infos, err := oracleTables(ctx, db)
 	if err != nil {
 		return nil, err
 	}
-	names := []string{}
-	for rows.Next() {
-		var n string
-		if err := rows.Scan(&n); err != nil {
-			_ = rows.Close()
-			return nil, err
-		}
-		names = append(names, n)
-	}
-	_ = rows.Close()
-	if err := rows.Err(); err != nil {
+	if err := oracleColumns(ctx, db, infos); err != nil {
 		return nil, err
 	}
+	if err := oracleIndexes(ctx, db, infos); err != nil {
+		return nil, err
+	}
+	if err := oracleConstraints(ctx, db, infos); err != nil {
+		return nil, err
+	}
+	return oracleRowCounts(ctx, db, names, infos)
+}
 
+func oracleTables(ctx context.Context, db *sql.DB) ([]string, map[string]*TableInfo, error) {
+	rows, err := db.QueryContext(ctx, `
+		SELECT table_name FROM user_tables
+		WHERE table_name NOT LIKE '%$%'
+		ORDER BY table_name`)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	names := []string{}
 	infos := map[string]*TableInfo{}
-	for _, n := range names {
-		infos[n] = &TableInfo{
-			Name: n, Schema: "", Columns: map[string]string{},
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, nil, err
+		}
+		names = append(names, name)
+		infos[name] = &TableInfo{
+			Name: name, Columns: map[string]string{},
 			Indexes: map[string]string{}, Constraints: map[string]string{},
 		}
 	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, err
+	}
+	return names, infos, nil
+}
 
-	colRows, err := db.QueryContext(ctx, `
+func oracleColumns(ctx context.Context, db *sql.DB, infos map[string]*TableInfo) error {
+	rows, err := db.QueryContext(ctx, `
 		SELECT table_name, column_name, data_type ||
 		       CASE WHEN data_type IN ('VARCHAR2','CHAR','NVARCHAR2','NCHAR','RAW')
 		             THEN '(' || data_length || ')'
-		            WHEN data_type IN ('NUMBER') AND data_precision IS NOT NULL
+		            WHEN data_type = 'NUMBER' AND data_precision IS NOT NULL
 		             THEN '(' || data_precision || ',' || NVL(data_scale,0) || ')'
 		            ELSE '' END
 		FROM user_tab_columns`)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	defer func() { _ = colRows.Close() }()
-	for colRows.Next() {
-		var t, c, ty string
-		if err := colRows.Scan(&t, &c, &ty); err != nil {
-			return nil, err
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var table, column, typ string
+		if err := rows.Scan(&table, &column, &typ); err != nil {
+			return err
 		}
-		if ti, ok := infos[t]; ok {
-			ti.Columns[c] = ty
+		if info, ok := infos[table]; ok {
+			info.Columns[column] = typ
 		}
 	}
-	if err := colRows.Err(); err != nil {
-		return nil, err
-	}
+	return rows.Err()
+}
 
-	// Indexes
-	idxRows, err := db.QueryContext(ctx, `
-		SELECT index_name, table_name, index_type
-		FROM user_indexes
-		WHERE table_name NOT LIKE '%$%'`)
+func oracleIndexes(ctx context.Context, db *sql.DB, infos map[string]*TableInfo) error {
+	rows, err := db.QueryContext(ctx, `
+		SELECT ui.index_name, ui.table_name,
+		       ui.uniqueness || ' ' || ui.index_type || ' (' ||
+		       LISTAGG(uic.column_name, ',') WITHIN GROUP (ORDER BY uic.column_position) || ')'
+		FROM user_indexes ui
+		JOIN user_ind_columns uic ON uic.index_name = ui.index_name AND uic.table_name = ui.table_name
+		WHERE ui.table_name NOT LIKE '%$%'
+		GROUP BY ui.index_name, ui.table_name, ui.uniqueness, ui.index_type`)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	defer func() { _ = idxRows.Close() }()
-	for idxRows.Next() {
-		var name, table, typ string
-		if err := idxRows.Scan(&name, &table, &typ); err != nil {
-			return nil, err
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var name, table, definition string
+		if err := rows.Scan(&name, &table, &definition); err != nil {
+			return err
 		}
-		if ti, ok := infos[table]; ok {
-			ti.Indexes[name] = typ
+		if info, ok := infos[table]; ok {
+			info.Indexes[name] = definition
 		}
 	}
-	if err := idxRows.Err(); err != nil {
-		return nil, err
-	}
+	return rows.Err()
+}
 
-	// Constraints
-	conRows, err := db.QueryContext(ctx, `
-		SELECT constraint_name, table_name, constraint_type
+func oracleConstraints(ctx context.Context, db *sql.DB, infos map[string]*TableInfo) error {
+	rows, err := db.QueryContext(ctx, `
+		SELECT constraint_name, table_name,
+		       constraint_type || ':' || status || ':' || validated || ':' ||
+		       NVL(search_condition_vc, '')
 		FROM user_constraints
 		WHERE table_name NOT LIKE '%$%'`)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	defer func() { _ = conRows.Close() }()
-	for conRows.Next() {
-		var name, table, typ string
-		if err := conRows.Scan(&name, &table, &typ); err != nil {
-			return nil, err
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var name, table, definition string
+		if err := rows.Scan(&name, &table, &definition); err != nil {
+			return err
 		}
-		if ti, ok := infos[table]; ok {
-			ti.Constraints[name] = typ
+		if info, ok := infos[table]; ok {
+			info.Constraints[name] = definition
 		}
 	}
-	if err := conRows.Err(); err != nil {
-		return nil, err
-	}
+	return rows.Err()
+}
 
+func oracleRowCounts(ctx context.Context, db *sql.DB, names []string, infos map[string]*TableInfo) (map[string]TableInfo, error) {
 	sort.Strings(names)
-	for _, n := range names {
-		ti := infos[n]
-		var cnt int64
+	out := make(map[string]TableInfo, len(names))
+	for _, name := range names {
+		var count int64
 		if err := db.QueryRowContext(ctx,
-			fmt.Sprintf("SELECT count(*) FROM %s", qora(n))).Scan(&cnt); err != nil {
-			return nil, fmt.Errorf("count %s: %w", n, err)
+			fmt.Sprintf("SELECT count(*) FROM %s", qora(name))).Scan(&count); err != nil {
+			return nil, fmt.Errorf("count %s: %w", name, err)
 		}
-		ti.RowCount = cnt
-		out[n] = *ti
+		info := infos[name]
+		info.RowCount = count
+		out[name] = *info
 	}
 	return out, nil
 }

@@ -45,6 +45,23 @@ func TestDiffIndexChange(t *testing.T) {
 	}
 }
 
+func TestDiffRowCounts(t *testing.T) {
+	before := map[string]TableInfo{
+		"public.changed": {RowCount: 5},
+		"public.same":    {RowCount: 2},
+		"public.removed": {RowCount: 1},
+	}
+	after := map[string]TableInfo{
+		"public.changed": {RowCount: 3},
+		"public.same":    {RowCount: 2},
+		"public.added":   {RowCount: 4},
+	}
+	diffs := DiffRowCounts(before, after)
+	if len(diffs) != 1 || diffs[0] != "public.changed row count changed: 5 -> 3" {
+		t.Fatalf("DiffRowCounts() = %v", diffs)
+	}
+}
+
 func TestDiffRowCountIgnored(t *testing.T) {
 	// Row counts are data, not schema — a rollback can't undelete rows and
 	// the diff must not flag them.

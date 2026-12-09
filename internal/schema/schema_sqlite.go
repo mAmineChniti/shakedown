@@ -8,123 +8,274 @@ import (
 	"strings"
 )
 
-// snapshotSQLite reads sqlite_master + PRAGMA table_info/index_list.
-// SQLite has no separate constraint catalog — CHECK/FK/UNIQUE live inside
-// the CREATE TABLE sql text, so Constraints stays empty (documented).
+// snapshotSQLite reads SQLite's catalog in table-focused phases. SQLite has
+// no separate constraint catalog: foreign keys come from
+// PRAGMA foreign_key_list and CHECK expressions are extracted from the
+// CREATE TABLE text in sqlite_master, so both appear in
+// TableInfo.Constraints and participate in rollback diffs.
 func snapshotSQLite(ctx context.Context, db *sql.DB) (map[string]TableInfo, error) {
-	out := map[string]TableInfo{}
-
-	rows, err := db.QueryContext(ctx, `
-		SELECT name FROM sqlite_master
-		WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`)
+	names, err := sqliteTableNames(ctx, db)
 	if err != nil {
 		return nil, err
 	}
-	type key struct{ name string }
-	infos := map[key]*TableInfo{}
-	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
-			_ = rows.Close()
-			return nil, err
-		}
-		infos[key{name}] = &TableInfo{
-			Name:        name,
-			Schema:      "main",
-			Columns:     map[string]string{},
-			Indexes:     map[string]string{},
+
+	out := make(map[string]TableInfo, len(names))
+	for _, name := range names {
+		info := TableInfo{
+			Name: name, Schema: "main",
+			Columns: map[string]string{}, Indexes: map[string]string{},
 			Constraints: map[string]string{},
 		}
-	}
-	_ = rows.Close()
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	if len(infos) == 0 {
-		return out, nil
-	}
-
-	for k := range infos {
-		// PRAGMA can't take bound params; name comes from sqlite_master.
-		colRows, err := db.QueryContext(ctx,
-			fmt.Sprintf("PRAGMA table_info(%s)", qi(k.name)))
+		if err := sqliteColumns(ctx, db, name, info.Columns); err != nil {
+			return nil, fmt.Errorf("read columns for %s: %w", name, err)
+		}
+		if err := sqliteIndexes(ctx, db, name, info.Indexes); err != nil {
+			return nil, fmt.Errorf("read indexes for %s: %w", name, err)
+		}
+		if err := sqliteConstraints(ctx, db, name, info.Constraints); err != nil {
+			return nil, fmt.Errorf("read constraints for %s: %w", name, err)
+		}
+		count, err := sqliteRowCount(ctx, db, name)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("count %s: %w", name, err)
 		}
-		for colRows.Next() {
-			var cid int
-			var name, typ string
-			var notnull, pk int
-			var dflt sql.NullString
-			if err := colRows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk); err != nil {
-				_ = colRows.Close()
-				return nil, err
-			}
-			infos[k].Columns[name] = typ
-		}
-		_ = colRows.Close()
-		if err := colRows.Err(); err != nil {
-			return nil, err
-		}
-
-		idxRows, err := db.QueryContext(ctx,
-			fmt.Sprintf("PRAGMA index_list(%s)", qi(k.name)))
-		if err != nil {
-			return nil, err
-		}
-		type idx struct{ name, origin string }
-		var idxs []idx
-		for idxRows.Next() {
-			var seq int
-			var name, unique, origin, partial string
-			if err := idxRows.Scan(&seq, &name, &unique, &origin, &partial); err != nil {
-				_ = idxRows.Close()
-				return nil, err
-			}
-			idxs = append(idxs, idx{name: name, origin: origin})
-		}
-		_ = idxRows.Close()
-		for _, ix := range idxs {
-			infoRows, err := db.QueryContext(ctx,
-				fmt.Sprintf("PRAGMA index_info(%s)", qi(ix.name)))
-			if err != nil {
-				return nil, err
-			}
-			var cols []string
-			for infoRows.Next() {
-				var seqno, cid int
-				var colName sql.NullString
-				if err := infoRows.Scan(&seqno, &cid, &colName); err != nil {
-					_ = infoRows.Close()
-					return nil, err
-				}
-				cols = append(cols, colName.String)
-			}
-			_ = infoRows.Close()
-			kind := "INDEX"
-			if ix.origin == "pk" {
-				kind = "PRIMARY KEY"
-			}
-			infos[k].Indexes[ix.name] = fmt.Sprintf("%s (%s) ON %s (%s)", kind, ix.name, k.name, strings.Join(cols, ","))
-		}
-	}
-
-	keys := make([]key, 0, len(infos))
-	for k := range infos {
-		keys = append(keys, k)
-	}
-	sort.Slice(keys, func(i, j int) bool { return keys[i].name < keys[j].name })
-	for _, k := range keys {
-		ti := infos[k]
-		var n int64
-		if err := db.QueryRowContext(ctx,
-			fmt.Sprintf("SELECT count(*) FROM %s", qi(k.name))).Scan(&n); err != nil {
-			return nil, fmt.Errorf("count %s: %w", k.name, err)
-		}
-		ti.RowCount = n
-		out["main."+k.name] = *ti
+		info.RowCount = count
+		out["main."+name] = info
 	}
 	return out, nil
 }
 
-// qi is shared with schema_mysql.go (same package).
+func sqliteTableNames(ctx context.Context, db *sql.DB) ([]string, error) {
+	rows, err := db.QueryContext(ctx, `
+		SELECT name FROM sqlite_master
+		WHERE type = 'table' AND name NOT LIKE 'sqlite_%'
+		ORDER BY name`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	var names []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		names = append(names, name)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return names, nil
+}
+
+func sqliteColumns(ctx context.Context, db *sql.DB, table string, columns map[string]string) error {
+	// PRAGMA cannot bind parameters; table is read from sqlite_master and qi quotes it.
+	rows, err := db.QueryContext(ctx, fmt.Sprintf("PRAGMA table_info(%s)", qi(table)))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var cid, notnull, pk int
+		var name, typ string
+		var defaultValue sql.NullString
+		if err := rows.Scan(&cid, &name, &typ, &notnull, &defaultValue, &pk); err != nil {
+			return err
+		}
+		columns[name] = typ
+	}
+	return rows.Err()
+}
+
+func sqliteIndexes(ctx context.Context, db *sql.DB, table string, indexes map[string]string) error {
+	rows, err := db.QueryContext(ctx, fmt.Sprintf("PRAGMA index_list(%s)", qi(table)))
+	if err != nil {
+		return err
+	}
+	type index struct{ name, origin string }
+	var found []index
+	for rows.Next() {
+		var seq int
+		var name, unique, origin, partial string
+		if err := rows.Scan(&seq, &name, &unique, &origin, &partial); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		found = append(found, index{name: name, origin: origin})
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+
+	for _, idx := range found {
+		cols, err := sqliteIndexColumns(ctx, db, idx.name)
+		if err != nil {
+			return fmt.Errorf("index %s: %w", idx.name, err)
+		}
+		kind := "INDEX"
+		if idx.origin == "pk" {
+			kind = "PRIMARY KEY"
+		}
+		indexes[idx.name] = fmt.Sprintf("%s (%s) ON %s (%s)", kind, idx.name, table, strings.Join(cols, ","))
+	}
+	return nil
+}
+
+func sqliteIndexColumns(ctx context.Context, db *sql.DB, name string) ([]string, error) {
+	rows, err := db.QueryContext(ctx, fmt.Sprintf("PRAGMA index_info(%s)", qi(name)))
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var cols []string
+	for rows.Next() {
+		var seqno, cid int
+		var colName sql.NullString
+		if err := rows.Scan(&seqno, &cid, &colName); err != nil {
+			return nil, err
+		}
+		cols = append(cols, colName.String)
+	}
+	return cols, rows.Err()
+}
+
+func sqliteRowCount(ctx context.Context, db *sql.DB, table string) (int64, error) {
+	var count int64
+	err := db.QueryRowContext(ctx, fmt.Sprintf("SELECT count(*) FROM %s", qi(table))).Scan(&count)
+	return count, err
+}
+
+// sqliteConstraints fills FOREIGN KEY (PRAGMA foreign_key_list) and CHECK
+// (extracted from the CREATE TABLE text) definitions.
+func sqliteConstraints(ctx context.Context, db *sql.DB, table string, constraints map[string]string) error {
+	if err := sqliteForeignKeys(ctx, db, table, constraints); err != nil {
+		return err
+	}
+	return sqliteChecks(ctx, db, table, constraints)
+}
+
+func sqliteForeignKeys(ctx context.Context, db *sql.DB, table string, constraints map[string]string) error {
+	rows, err := db.QueryContext(ctx, fmt.Sprintf("PRAGMA foreign_key_list(%s)", qi(table)))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rows.Close() }()
+
+	type fk struct {
+		refTable string
+		onUpdate string
+		onDelete string
+		from, to []string
+	}
+	byID := map[int]*fk{}
+	var ids []int
+	for rows.Next() {
+		var id, seq int
+		var refTable, from, to sql.NullString
+		var onUpdate, onDelete, match string
+		if err := rows.Scan(&id, &seq, &refTable, &from, &to, &onUpdate, &onDelete, &match); err != nil {
+			return err
+		}
+		f, ok := byID[id]
+		if !ok {
+			f = &fk{refTable: refTable.String, onUpdate: onUpdate, onDelete: onDelete}
+			byID[id] = f
+			ids = append(ids, id)
+		}
+		f.from = append(f.from, from.String)
+		f.to = append(f.to, to.String)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	sort.Ints(ids)
+	for i, id := range ids {
+		f := byID[id]
+		def := fmt.Sprintf("FOREIGN KEY (%s) REFERENCES %s (%s) ON DELETE %s ON UPDATE %s",
+			strings.Join(f.from, ","), f.refTable, strings.Join(f.to, ","), f.onDelete, f.onUpdate)
+		constraints[fmt.Sprintf("fk_%d", i)] = def
+	}
+	return nil
+}
+
+func sqliteChecks(ctx context.Context, db *sql.DB, table string, constraints map[string]string) error {
+	var createSQL sql.NullString
+	err := db.QueryRowContext(ctx,
+		`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?`, table).Scan(&createSQL)
+	if err != nil || !createSQL.Valid {
+		return err
+	}
+	for i, expr := range extractChecks(createSQL.String) {
+		constraints[fmt.Sprintf("check_%d", i)] = "CHECK " + expr
+	}
+	return nil
+}
+
+// extractChecks returns the parenthesized expressions following each CHECK
+// keyword in CREATE TABLE text, in order of appearance. Parentheses inside
+// quoted strings/identifiers do not affect balancing.
+func extractChecks(sqlText string) []string {
+	var out []string
+	upper := strings.ToUpper(sqlText)
+	for search := 0; search < len(sqlText); {
+		i := strings.Index(upper[search:], "CHECK")
+		if i < 0 {
+			break
+		}
+		i += search
+		j := i + len("CHECK")
+		for j < len(sqlText) && (sqlText[j] == ' ' || sqlText[j] == '\t' || sqlText[j] == '\n' || sqlText[j] == '\r') {
+			j++
+		}
+		if j >= len(sqlText) || sqlText[j] != '(' {
+			search = i + len("CHECK")
+			continue
+		}
+		expr, end, ok := balancedParens(sqlText, j)
+		if !ok {
+			break
+		}
+		out = append(out, expr)
+		search = end
+		upper = strings.ToUpper(sqlText)
+	}
+	return out
+}
+
+func balancedParens(s string, open int) (string, int, bool) {
+	depth := 0
+	for i := open; i < len(s); i++ {
+		switch s[i] {
+		case '\'', '"', '`':
+			quote := s[i]
+			i++
+			for i < len(s) {
+				if s[i] == quote {
+					if i+1 < len(s) && s[i+1] == quote { // doubled quote escape
+						i += 2
+						continue
+					}
+					break
+				}
+				i++
+			}
+		case '[':
+			for i < len(s) && s[i] != ']' {
+				i++
+			}
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				return s[open+1 : i], i + 1, true
+			}
+		}
+	}
+	return "", 0, false
+}
