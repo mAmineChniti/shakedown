@@ -33,7 +33,7 @@ import (
 )
 
 // Version is set at release time via -ldflags.
-var Version = "0.3.3"
+var Version = "0.3.4"
 
 func main() {
 	if len(os.Args) == 2 && (os.Args[1] == "--version" || os.Args[1] == "-version" || os.Args[1] == "version") {
