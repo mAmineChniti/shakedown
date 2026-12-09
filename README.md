@@ -56,7 +56,7 @@ chmod +x shakedown_linux_amd64
 [Releases](https://github.com/mAmineChniti/shakedown/releases) and install:
 
 ```bash
-sudo dpkg -i shakedown_0.1.2_amd64.deb
+sudo dpkg -i shakedown_0.3.2_amd64.deb
 ```
 
 **Arch Linux (AUR)** — via `yay` (or any AUR helper):
@@ -78,6 +78,13 @@ no Docker.
 
 ```bash
 shakedown cleanup
+```
+
+**Init** — pull a container image without provisioning a database:
+
+```bash
+shakedown init postgres 16
+shakedown init mysql 8.4
 ```
 
 ## Usage
@@ -113,6 +120,7 @@ The flags build the **starting state** the migrations run against:
 | `--allow-remote-scratch` | | Permit non-local `--dsn` hosts (never use on production) |
 | `--format` | `-f` | Output: `text` (default, colored), `json`, `markdown` |
 | `--min-severity` | `-m` | Lowest severity that fails the run: `info`, `warning` (default), `critical` |
+| `--no-interactive` | | Disable the interactive wizard (use flags only) |
 
 So this command:
 
