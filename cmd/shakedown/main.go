@@ -33,7 +33,7 @@ import (
 )
 
 // Version is set at release time via -ldflags.
-var Version = "0.3.2"
+var Version = "0.3.3"
 
 func main() {
 	if len(os.Args) == 2 && (os.Args[1] == "--version" || os.Args[1] == "-version" || os.Args[1] == "version") {
@@ -53,6 +53,19 @@ func main() {
 		os.Exit(exitCode)
 	}
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+}
+
+// prepareEngines provisions (or validates) the scratch engine and loads
+// baseline/data/synthetic rows, returning the engine on success.
+func prepareEngines(ctx context.Context, dbEngine, version, dsn string, allowRemote bool, baseline, dataDump, statsFile string, stderr io.Writer) (engine.Engine, error) {
+	eng, err := newEngine(ctx, dbEngine, version, dsn, allowRemote)
+	if err != nil {
+		return nil, err
+	}
+	if err = engSetup(ctx, eng, baseline, dataDump, statsFile, stderr); err != nil {
+		return nil, err
+	}
+	return eng, nil
 }
 
 func run(args []string, stdout, stderr io.Writer) int {
@@ -110,13 +123,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	eng, err := newEngine(ctx, *dbEngine, *version, *dsn, *allowRemote)
+	eng, err := prepareEngines(ctx, *dbEngine, *version, *dsn, *allowRemote, *baseline, *dataDump, *statsFile, stderr)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "shakedown: %v\n", err)
-		return 2
-	}
-
-	if err = engSetup(ctx, eng, *baseline, *dataDump, *statsFile, stderr); err != nil {
 		return 2
 	}
 	defer func() {
@@ -303,6 +312,81 @@ func stdinIsTTY() bool {
 	return term.IsTerminal(int(os.Stdin.Fd()))
 }
 
+func engineVersionGroup(eng, ver *string) *huh.Group {
+	return huh.NewGroup(
+		huh.NewSelect[string]().
+			Title("Database engine").
+			Options(
+				huh.NewOption("PostgreSQL", "postgres"),
+				huh.NewOption("MySQL / MariaDB", "mysql"),
+				huh.NewOption("SQLite (no Docker)", "sqlite"),
+				huh.NewOption("SQL Server", "mssql"),
+				huh.NewOption("Oracle", "oracle"),
+			).
+			Value(eng),
+		huh.NewInput().
+			Title("Image version").
+			Description("blank = engine default — e.g. 16, 8.4, mariadb:11.4, 2022-latest").
+			Value(ver),
+	).Title("Target database").
+		Description("Ctrl+C cancels the wizard.")
+}
+
+func migrationGroup(mig *string, validate func(string) error) *huh.Group {
+	return huh.NewGroup(
+		huh.NewFilePicker().
+			Title("Migration file or directory").
+			Description("an up-migration .sql file, or a directory of migrations — o/→ opens folders").
+			FileAllowed(true).
+			DirAllowed(true).
+			Value(mig).
+			Validate(validate),
+	).Title("Migrations")
+}
+
+func startingStateGroup(base, data, stats *string, validateBase, validateData, validateStats func(string) error) *huh.Group {
+	return huh.NewGroup(
+		huh.NewFilePicker().
+			Title("Baseline schema dump").
+			Description("optional — schema-only SQL of the current database — tab skips").
+			FileAllowed(true).
+			DirAllowed(false).
+			AllowedTypes([]string{".sql"}).
+			Value(base).
+			Validate(validateBase),
+		huh.NewFilePicker().
+			Title("Data dump").
+			Description("optional — data SQL loaded after the baseline — tab skips").
+			FileAllowed(true).
+			DirAllowed(false).
+			AllowedTypes([]string{".sql"}).
+			Value(data).
+			Validate(validateData),
+		huh.NewFilePicker().
+			Title("Stats file").
+			Description("optional — 'table rows' per line for synthetic volume — tab skips").
+			FileAllowed(true).
+			DirAllowed(false).
+			Value(stats).
+			Validate(validateStats),
+	).Title("Starting state").
+		Description("Optional files; press tab to skip one.")
+}
+
+func reportGroup(format *string) *huh.Group {
+	return huh.NewGroup(
+		huh.NewSelect[string]().
+			Title("Output format").
+			Options(
+				huh.NewOption("Text (colored)", "text"),
+				huh.NewOption("JSON", "json"),
+				huh.NewOption("Markdown", "markdown"),
+			).
+			Value(format),
+	).Title("Report").
+		Description("The rehearsal starts after this step.")
+}
+
 // interactive runs a guided setup wizard when shakedown is invoked bare
 // on a terminal. Flags the user already passed are used as the wizard's
 // defaults. It returns the migration path, or nil if the user cancelled.
@@ -363,71 +447,11 @@ func interactive(fs *flag.FlagSet, stderr io.Writer) ([]string, error) {
 	km.FilePicker.Close = key.NewBinding(key.WithKeys("esc"), key.WithHelp("esc", "close · h/← up"))
 
 	form := huh.NewForm(
-		huh.NewGroup(
-			huh.NewSelect[string]().
-				Title("Database engine").
-				Options(
-					huh.NewOption("PostgreSQL", "postgres"),
-					huh.NewOption("MySQL / MariaDB", "mysql"),
-					huh.NewOption("SQLite (no Docker)", "sqlite"),
-					huh.NewOption("SQL Server", "mssql"),
-					huh.NewOption("Oracle", "oracle"),
-				).
-				Value(&eng),
-			huh.NewInput().
-				Title("Image version").
-				Description("blank = engine default — e.g. 16, 8.4, mariadb:11.4, 2022-latest").
-				Value(&ver),
-		).Title("Target database").
-			Description("Ctrl+C cancels the wizard."),
-		huh.NewGroup(
-			huh.NewFilePicker().
-				Title("Migration file or directory").
-				Description("an up-migration .sql file, or a directory of migrations — o/→ opens folders").
-				FileAllowed(true).
-				DirAllowed(true).
-				Value(&mig).
-				Validate(migrationPath),
-		).Title("Migrations"),
-		huh.NewGroup(
-			huh.NewFilePicker().
-				Title("Baseline schema dump").
-				Description("optional — schema-only SQL of the current database — tab skips").
-				FileAllowed(true).
-				DirAllowed(false).
-				AllowedTypes([]string{".sql"}).
-				Value(&base).
-				Validate(optionalFile),
-			huh.NewFilePicker().
-				Title("Data dump").
-				Description("optional — data SQL loaded after the baseline — tab skips").
-				FileAllowed(true).
-				DirAllowed(false).
-				AllowedTypes([]string{".sql"}).
-				Value(&data).
-				Validate(optionalFile),
-			huh.NewFilePicker().
-				Title("Stats file").
-				Description("optional — 'table rows' per line for synthetic volume — tab skips").
-				FileAllowed(true).
-				DirAllowed(false).
-				Value(&stats).
-				Validate(statsPath),
-		).Title("Starting state").
-			Description("Optional files; press tab to skip one."),
-		huh.NewGroup(
-			huh.NewSelect[string]().
-				Title("Output format").
-				Options(
-					huh.NewOption("Text (colored)", "text"),
-					huh.NewOption("JSON", "json"),
-					huh.NewOption("Markdown", "markdown"),
-				).
-				Value(&format),
-		).Title("Report").
-			Description("The rehearsal starts after this step."),
-	).
-		WithKeyMap(km).
+		engineVersionGroup(&eng, &ver),
+		migrationGroup(&mig, migrationPath),
+		startingStateGroup(&base, &data, &stats, optionalFile, optionalFile, statsPath),
+		reportGroup(&format),
+	).WithKeyMap(km).
 		WithOutput(stderr)
 
 	if err := form.Run(); err != nil {
