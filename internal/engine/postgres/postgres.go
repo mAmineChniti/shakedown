@@ -69,6 +69,7 @@ func New(ctx context.Context, opts engine.Options) (*Engine, error) {
 	// -p 127.0.0.1::5432 asks Docker for a random host port on loopback only.
 	args := []string{
 		"run", "-d", "--name", e.container,
+		"-l", "shakedown=true",
 		"-e", "POSTGRES_PASSWORD=" + password,
 		"-e", "POSTGRES_DB=" + dbName,
 		"-p", "127.0.0.1::5432",

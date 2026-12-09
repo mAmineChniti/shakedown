@@ -67,6 +67,7 @@ func New(ctx context.Context, opts engine.Options) (*Engine, error) {
 
 	args := []string{
 		"run", "-d", "--name", e.container,
+		"-l", "shakedown=true",
 		"-e", "ACCEPT_EULA=Y",
 		"-e", "MSSQL_SA_PASSWORD=" + saPassword,
 		"-p", "127.0.0.1::1433",

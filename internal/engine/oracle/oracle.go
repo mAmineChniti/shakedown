@@ -68,6 +68,7 @@ func New(ctx context.Context, opts engine.Options) (*Engine, error) {
 
 	args := []string{
 		"run", "-d", "--name", e.container,
+		"-l", "shakedown=true",
 		"-e", "ORACLE_PASSWORD=" + password,
 		"-p", "127.0.0.1::1521",
 		image,

@@ -71,6 +71,7 @@ func New(ctx context.Context, opts engine.Options) (*Engine, error) {
 	// MySQL needs a moment for initdb; the entrypoint creates MYSQL_DATABASE.
 	args := []string{
 		"run", "-d", "--name", e.container,
+		"-l", "shakedown=true",
 		"-e", "MYSQL_ROOT_PASSWORD=" + password,
 		"-e", "MYSQL_DATABASE=" + dbName,
 		// performance_schema is on by default in MySQL 8 / MariaDB 10.5+;

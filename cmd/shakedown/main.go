@@ -33,7 +33,7 @@ import (
 )
 
 // Version is set at release time via -ldflags.
-var Version = "dev"
+var Version = "0.3.0"
 
 func main() {
 	if len(os.Args) == 2 && (os.Args[1] == "--version" || os.Args[1] == "-version" || os.Args[1] == "version") {
@@ -41,7 +41,12 @@ func main() {
 		return
 	}
 	if len(os.Args) == 2 && (os.Args[1] == "cleanup" || os.Args[1] == "--cleanup") {
-		os.Exit(cleanupDocker(os.Stdout, os.Stderr))
+		exitCode := cleanupDocker(os.Stdout, os.Stderr, false)
+		os.Exit(exitCode)
+	}
+	if len(os.Args) == 2 && os.Args[1] == "--cleanup-dry-run" {
+		exitCode := cleanupDocker(os.Stdout, os.Stderr, true)
+		os.Exit(exitCode)
 	}
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
@@ -60,6 +65,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	statsFile := fs.String("stats", "", "synthetic row counts: lines of 'table rows' (-s)")
 	format := fs.String("format", "text", "output format: text|json|markdown (-f)")
 	minSev := fs.String("min-severity", "warning", "minimum finding severity that fails the run: info|warning|critical (-m)")
+	noInteractive := fs.Bool("no-interactive", false, "disable the interactive setup wizard (use flags only)")
 
 	if err := fs.Parse(expandShorthands(args)); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -68,7 +74,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	migArgs := fs.Args()
-	if len(migArgs) == 0 {
+	if len(migArgs) == 0 && !*noInteractive {
 		if !stdinIsTTY() {
 			_, _ = fmt.Fprint(stderr, usage)
 			return 2
@@ -257,16 +263,29 @@ func expandShorthands(args []string) []string {
 	out := make([]string, 0, len(args))
 	for i := range len(args) {
 		a := args[i]
-		if len(a) == 2 && a[0] == '-' {
-			if name, ok := long[a[1]]; ok {
+		if len(a) > 0 && a[0] == '-' && len(a) > 1 && a[1] != '-' {
+			// Combined or single short flags: -v, -vf, -f=json, -ef=16, etc.
+			// Walk each character after the leading '-'.
+			for j := 1; j < len(a); j++ {
+				c := a[j]
+				name, ok := long[c]
+				if !ok {
+					// Unknown short flag: keep as-is and let flag parsing reject it.
+					out = append(out, a)
+					break
+				}
+				if j+1 < len(a) && a[j+1] == '=' {
+					out = append(out, "--"+name+"="+a[j+2:])
+					break
+				}
 				out = append(out, "--"+name)
-				continue
 			}
-		} else if len(a) > 2 && a[0] == '-' && a[1] != '-' {
-			if name, ok := long[a[1]]; ok && a[2] == '=' {
-				out = append(out, "--"+name+"="+a[3:])
-				continue
-			}
+			continue
+		}
+		if len(a) > 1 && a[0] == '-' && a[1] != '-' && len(a) > 2 && a[2] == '=' {
+			// Long flag with inline value: --engine=postgres
+			out = append(out, a)
+			continue
 		}
 		out = append(out, a)
 	}
@@ -408,6 +427,7 @@ func interactive(fs *flag.FlagSet, stderr io.Writer) ([]string, error) {
 
 	if err := form.Run(); err != nil {
 		if errors.Is(err, huh.ErrUserAborted) {
+			_, _ = fmt.Fprintln(stderr, "shakedown: setup wizard cancelled")
 			return nil, nil
 		}
 		return nil, fmt.Errorf("setup wizard: %w", err)
@@ -428,10 +448,12 @@ func interactive(fs *flag.FlagSet, stderr io.Writer) ([]string, error) {
 	return []string{mig}, nil
 }
 
-// cleanupDocker removes any leftover shakedown-* scratch containers. Useful
-// after a crash or kill that bypassed normal teardown.
-func cleanupDocker(stdout, stderr io.Writer) int {
-	out, err := exec.Command("docker", "ps", "-aq", "--filter", "name=shakedown-").Output()
+// cleanupDocker removes any leftover shakedown-* scratch containers.
+// Useful after a crash or kill that bypassed normal teardown. With dryRun
+// set it only lists what would be removed.
+func cleanupDocker(stdout, stderr io.Writer, dryRun bool) int {
+	args := []string{"ps", "-aq", "--filter", "label=shakedown=true"}
+	out, err := exec.Command("docker", args...).Output()
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "shakedown: docker: %v\n", err)
 		return 2
@@ -441,7 +463,11 @@ func cleanupDocker(stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintln(stdout, "no leftover shakedown containers")
 		return 0
 	}
-	args := append([]string{"rm", "-f"}, ids...)
+	if dryRun {
+		_, _ = fmt.Fprintf(stdout, "would remove %d leftover shakedown container(s)\n", len(ids))
+		return 0
+	}
+	args = append([]string{"rm", "-f"}, ids...)
 	if o, err := exec.Command("docker", args...).CombinedOutput(); err != nil {
 		_, _ = fmt.Fprintf(stderr, "shakedown: docker rm: %v\n%s", err, o)
 		return 2
