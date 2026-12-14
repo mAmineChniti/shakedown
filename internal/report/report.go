@@ -193,7 +193,7 @@ func renderMarkdown(w io.Writer, results []runner.MigrationResult) error {
 			lines = append(lines, fmt.Sprintf("- lock observed: `%s` on `%s`%s", l.Mode, l.Relation, waited))
 		}
 		if r.LockSamples > 0 {
-			lines = append(lines, fmt.Sprintf("- lock samples: %d polls (immediate + 10ms interval + final sweep)", r.LockSamples))
+			lines = append(lines, fmt.Sprintf("- lock samples: %d polls (immediate + adaptive 1ms-to-10ms interval + final sweep)", r.LockSamples))
 		}
 		for _, f := range r.Rollback {
 			lines = append(lines, fmt.Sprintf("- %s **rollback/%s**: %s%s",
