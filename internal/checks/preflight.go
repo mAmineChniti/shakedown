@@ -60,6 +60,11 @@ func (d DataSafety) analyzeStatement(ctx context.Context, sess Session, stmt str
 		if len(toks) > 1 && isKw(toks[1], "TABLE") {
 			return d.analyzeCreateTable(ctx, sess, stmt, toks)
 		}
+		// Stored routine definitions carry a body we can still inspect for
+		// dynamic SQL; fall through to the extraction block below.
+		if createDefinesRoutine(toks) {
+			break
+		}
 		return d.analyzeCreateIndexToks(ctx, sess, stmt, toks)
 	case isKw(toks[0], "ALTER") && len(toks) > 1 && isKw(toks[1], "TABLE"):
 		return d.analyzeAlterTable(ctx, sess, stmt, toks)
@@ -67,6 +72,29 @@ func (d DataSafety) analyzeStatement(ctx context.Context, sess Session, stmt str
 		return d.analyzeDelete(ctx, sess, stmt, toks)
 	case isKw(toks[0], "UPDATE"):
 		return d.analyzeUpdate(ctx, sess, stmt, toks)
+	}
+	// Stored routine calls: read the body from the catalog when possible and
+	// probe the statements inside it. The body is not visible in the
+	// migration file, so this is the only way to inspect its data effects.
+	if depth < 2 {
+		if name, ok := routineCallName(d.Dialect, stmt); ok {
+			if body, ok := routineBodyFunc(ctx, sess, name); ok {
+				var out []Finding
+				bodyVars := cloneVars(vars)
+				for _, innerStmt := range SplitStatements(body) {
+					scanAssignments(innerStmt, bodyVars)
+					for _, f := range d.analyzeStatement(ctx, sess, Normalize(innerStmt), bodyVars, depth+1) {
+						if f.Evidence != "" {
+							f.Evidence = "routine " + name + ": " + f.Evidence
+						} else {
+							f.Evidence = "routine " + name + " body"
+						}
+						out = append(out, f)
+					}
+				}
+				return out
+			}
+		}
 	}
 	// Dynamic execution with literal SQL: probe the generated statements.
 	if depth < 2 && hasDynamicKeyword(stmt) {
@@ -88,6 +116,23 @@ func (d DataSafety) analyzeStatement(ctx context.Context, sess Session, stmt str
 		}
 	}
 	return nil
+}
+
+// createDefinesRoutine reports whether toks start a CREATE statement that
+// defines a stored routine, allowing its body to be scanned for dynamic SQL.
+func createDefinesRoutine(toks []sqlTok) bool {
+	i := 1
+	for i < len(toks) && (isKw(toks[i], "OR") || isKw(toks[i], "REPLACE")) {
+		i++
+	}
+	if i >= len(toks) {
+		return false
+	}
+	switch strings.ToUpper(toks[i].text) {
+	case "PROCEDURE", "FUNCTION", "TRIGGER", "PACKAGE":
+		return true
+	}
+	return false
 }
 
 // analyzeAlterTable extracts the table name token and hands the remaining

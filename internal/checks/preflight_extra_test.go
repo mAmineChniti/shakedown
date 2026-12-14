@@ -118,6 +118,108 @@ func TestScanAssignmentsAndPGDeclare(t *testing.T) {
 	}
 }
 
+func TestDynamicSQLExpressionFolding(t *testing.T) {
+	cases := []struct {
+		name  string
+		stmts []string
+		want  string
+	}{
+		{
+			name:  "select into concatenation",
+			stmts: []string{`SELECT 'DROP TABLE ' || UPPER('logs') INTO v_sql;`, `EXECUTE v_sql;`},
+			want:  "DROP TABLE LOGS",
+		},
+		{
+			name:  "declare replace",
+			stmts: []string{`DECLARE v_sql text := REPLACE('DROP TABLE x', 'x', 'logs');`, `EXECUTE v_sql;`},
+			want:  "DROP TABLE logs",
+		},
+		{
+			name:  "set concat variable",
+			stmts: []string{`SET @t = 'logs';`, `SET @sql = 'DROP TABLE ' + @t;`, `EXEC @sql;`},
+			want:  "DROP TABLE logs",
+		},
+		{
+			name:  "direct function concat",
+			stmts: []string{`EXECUTE 'DROP TABLE ' || UPPER('logs');`},
+			want:  "DROP TABLE LOGS",
+		},
+		{
+			name:  "format literal concat",
+			stmts: []string{`EXECUTE format('DROP TABLE %I', 'lo' || 'gs');`},
+			want:  "DROP TABLE logs",
+		},
+		{
+			name:  "format concat function",
+			stmts: []string{`EXECUTE format('DROP TABLE %I', CONCAT('lo', 'gs'));`},
+			want:  "DROP TABLE logs",
+		},
+		{
+			name:  "select into concat function",
+			stmts: []string{`SELECT CONCAT('DROP ', 'TABLE logs') INTO v;`, `EXECUTE v;`},
+			want:  "DROP TABLE logs",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			vars := map[string]string{}
+			var inners []string
+			for _, stmt := range tc.stmts {
+				scanAssignments(stmt, vars)
+				got, opaque := extractDynamicSQL(stmt, vars)
+				if opaque {
+					t.Fatalf("%q: unexpectedly opaque (inners=%v)", stmt, got)
+				}
+				inners = append(inners, got...)
+			}
+			if len(inners) != 1 || inners[0] != tc.want {
+				t.Fatalf("inners = %v, want [%s]", inners, tc.want)
+			}
+		})
+	}
+}
+
+func TestDynamicSQLStaleAssignmentIsCleared(t *testing.T) {
+	vars := map[string]string{}
+	stmts := []string{
+		`SET @sql = 'DROP TABLE logs';`,
+		`SET @sql = @unknown;`,
+		`EXEC @sql;`,
+	}
+	for _, stmt := range stmts {
+		scanAssignments(stmt, vars)
+	}
+	inners, opaque := extractDynamicSQL(stmts[2], vars)
+	if !opaque || len(inners) != 0 {
+		t.Fatalf("stale assignment must stay opaque: inners=%v opaque=%v", inners, opaque)
+	}
+}
+
+func TestDynamicSQLUnresolvedExpressionStaysOpaque(t *testing.T) {
+	vars := map[string]string{}
+	stmt := `EXECUTE 'DROP TABLE ' || UPPER(unknown_col);`
+	inners, opaque := extractDynamicSQL(stmt, vars)
+	if !opaque || len(inners) != 0 {
+		t.Fatalf("unresolved expression must stay opaque: inners=%v opaque=%v", inners, opaque)
+	}
+}
+
+func TestResolveValueRejectsNonConstantExpressions(t *testing.T) {
+	vars := map[string]string{"T": "logs"}
+	for _, expr := range []string{
+		`table_name`,
+		`(SELECT table_name FROM catalog)`,
+		`UPPER(column_name)`,
+		`CAST(column_name AS VARCHAR(20))`,
+		`CONCAT('DROP TABLE ', table_name)`,
+		`'DROP TABLE ' || table_name`,
+	} {
+		if v, ok := resolveValue(expr, vars); ok {
+			t.Errorf("resolveValue(%q) = %q, want unresolved", expr, v)
+		}
+	}
+}
+
 func TestDynamicSQLConcatIsProbed(t *testing.T) {
 	// Variable assigned earlier in the same file resolves the concatenation.
 	findings := analyzeSQLite(t,
@@ -132,6 +234,22 @@ func TestDynamicSQLConcatIsProbed(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("expected concat dynamic DROP finding at statement 2, got %+v", findings)
+	}
+}
+
+func TestCreateRoutineBodyDynamicSQLProbed(t *testing.T) {
+	fs := analyzeSQLite(t,
+		`CREATE PROCEDURE p AS EXEC('DROP TABLE logs')`,
+		`CREATE FUNCTION f() RETURNS void AS $$ BEGIN EXECUTE 'DROP TABLE logs'; END $$ LANGUAGE plpgsql`,
+	)
+	var found int
+	for _, f := range fs {
+		if f.Severity == Critical && strings.Contains(f.Message, "permanently lost") {
+			found++
+		}
+	}
+	if found != 2 {
+		t.Fatalf("expected both routine definitions' dynamic DROP probed, got %+v", fs)
 	}
 }
 
