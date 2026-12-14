@@ -571,11 +571,23 @@ func backendID(ctx context.Context, db *sql.DB, d engine.Dialect) (int64, error)
 	return id, err
 }
 
-// lockSampleInterval is how often the sampler polls the lock catalog.
-// The first sample runs immediately and a final sweep runs when the
-// migration finishes, so brief locks are missed less often than with a
-// plain fixed ticker.
-const lockSampleInterval = 10 * time.Millisecond
+// Lock sampling is adaptive: it starts at 1ms so short-lived locks in
+// fast migrations are not lost between 10ms polls, then backs off to
+// 10ms after lockSampleFastWindow. The first sample runs immediately and
+// a final sweep runs when the migration finishes.
+const (
+	lockSampleFastInterval = time.Millisecond
+	lockSampleInterval     = 10 * time.Millisecond
+	lockSampleFastWindow   = 100 * time.Millisecond
+)
+
+// lockSampleDelay returns the polling interval for elapsed sampler time.
+func lockSampleDelay(elapsed time.Duration) time.Duration {
+	if elapsed < lockSampleFastWindow {
+		return lockSampleFastInterval
+	}
+	return lockSampleInterval
+}
 
 // sampleLocks polls the engine's lock catalog while a migration executes,
 // recording distinct (relation, mode) pairs and how long ungranted locks
@@ -606,7 +618,9 @@ func (r *Runner) sampleLocks(ctx context.Context, db *sql.DB, migID int64, stop 
 	}
 
 	sampleOnce()
-	ticker := time.NewTicker(lockSampleInterval)
+	start := time.Now()
+	interval := lockSampleFastInterval
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		select {
@@ -619,6 +633,10 @@ func (r *Runner) sampleLocks(ctx context.Context, db *sql.DB, migID int64, stop 
 			return
 		case <-ticker.C:
 			sampleOnce()
+			if next := lockSampleDelay(time.Since(start)); next != interval {
+				interval = next
+				ticker.Reset(interval)
+			}
 		}
 	}
 }
@@ -767,7 +785,9 @@ func (r *Runner) sampleSQLiteLocks(ctx context.Context, db *sql.DB, stop <-chan 
 	}
 
 	probe()
-	ticker := time.NewTicker(lockSampleInterval)
+	start := time.Now()
+	interval := lockSampleFastInterval
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		select {
@@ -783,6 +803,10 @@ func (r *Runner) sampleSQLiteLocks(ctx context.Context, db *sql.DB, stop <-chan 
 			return
 		case <-ticker.C:
 			probe()
+			if next := lockSampleDelay(time.Since(start)); next != interval {
+				interval = next
+				ticker.Reset(interval)
+			}
 		}
 	}
 }

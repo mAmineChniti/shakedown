@@ -166,6 +166,23 @@ func TestPerStatementAttribution(t *testing.T) {
 	}
 }
 
+func TestLockSampleDelayAdapts(t *testing.T) {
+	cases := []struct {
+		elapsed time.Duration
+		want    time.Duration
+	}{
+		{0, lockSampleFastInterval},
+		{lockSampleFastWindow - time.Millisecond, lockSampleFastInterval},
+		{lockSampleFastWindow, lockSampleInterval},
+		{time.Second, lockSampleInterval},
+	}
+	for _, tc := range cases {
+		if got := lockSampleDelay(tc.elapsed); got != tc.want {
+			t.Errorf("lockSampleDelay(%s) = %s, want %s", tc.elapsed, got, tc.want)
+		}
+	}
+}
+
 func TestSQLiteLockSamplerProbesWriteLock(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()

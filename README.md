@@ -33,10 +33,12 @@ with migration/catalog evidence for engine-specific checks.
   non-blocking `BEGIN IMMEDIATE` that detects the migration session
   holding the database write lock) and reports the lock modes observed,
   including how long ungranted locks waited when measurable. Sampling
-  runs immediately, every 10ms, and once more at completion; the report
-  includes the poll count (`lock_samples`) behind the observations, and
-  locks shorter than one interval can still fall between samples
-  (tracked: [#1](https://github.com/mAmineChniti/shakedown/issues/1)).
+  runs immediately, at 1ms for the first 100ms (so short-lived locks in
+  fast migrations are not lost between coarse polls), then every 10ms,
+  and once more at completion; the report includes the poll count
+  (`lock_samples`) behind the observations, and sub-millisecond locks can
+  still fall between samples (tracked:
+  [#1](https://github.com/mAmineChniti/shakedown/issues/1)).
 - **Table rewrites** — each engine supplies a storage identity per table
   (Postgres `relfilenode`, SQLite `rootpage`, SQL Server heap/clustered
   allocation units, MySQL InnoDB tablespace id, Oracle segment id); a
@@ -256,14 +258,15 @@ place), not fine print. Contributions are welcome; see
 
 ### Tracked improvements
 
-- **Sub-interval locks can be missed** —
-  [#1](https://github.com/mAmineChniti/shakedown/issues/1): lock sampling is
-  polling (immediate sample, then every 10ms, plus a final sweep). Locks
-  held for less than one interval can fall between polls. Mitigations in
-  place: wait times are measured per lock, Oracle waits use `v$lock.ctime`,
-  and every report carries the `lock_samples` poll count. SQLite's probe
-  detects the database write lock being held, not per-table lock modes;
-  Oracle sampling needs catalog privileges (`v$lock`) and is best-effort.
+- **Sub-millisecond locks can be missed** —
+  [#1](https://github.com/mAmineChniti/shakedown/issues/1): lock sampling
+  is polling (immediate sample, then 1ms for the first 100ms, then every
+  10ms, plus a final sweep). Locks held for less than the active interval
+  can fall between polls. Mitigations in place: wait times are measured
+  per lock, Oracle waits use `v$lock.ctime`, and every report carries the
+  `lock_samples` poll count. SQLite's probe detects the database write
+  lock being held, not per-table lock modes; Oracle sampling needs catalog
+  privileges (`v$lock`) and is best-effort.
 - **No production workload in scratch databases** —
   [#2](https://github.com/mAmineChniti/shakedown/issues/2): lock *modes* are
   proven and rehearsal-observed wait times are reported, but contention
