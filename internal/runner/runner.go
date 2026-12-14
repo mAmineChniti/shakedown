@@ -61,6 +61,9 @@ type MigrationResult struct {
 	DownFile string `json:"down_file,omitempty"`
 	// Rollback records the outcome of down-migration verification.
 	Rollback []checks.Finding `json:"rollback,omitempty"`
+	// Load summarizes the opt-in concurrent workload that ran while
+	// this migration executed; nil when the mode is off.
+	Load *LoadStats `json:"load,omitempty"`
 }
 
 // Runner applies migrations sequentially.
@@ -71,6 +74,8 @@ type Runner struct {
 	post            []checks.PostCheck
 	checksum        bool
 	requireRollback bool
+	loadReaders     int
+	loadWriters     int
 }
 
 // Option configures a Runner.
@@ -104,6 +109,18 @@ func totalRows(tables map[string]schema.TableInfo) int64 {
 // migrations.
 func WithRequireRollback(required bool) Option {
 	return func(r *Runner) { r.requireRollback = required }
+}
+
+// WithConcurrentLoad enables an opt-in background workload during each
+// migration: readers run SELECT COUNT(*) loops and writers run minimal
+// self-assign UPDATE transactions against the pre-migration tables, so
+// lock waits under contention become visible in per-migration results.
+// Zero values (the default) keep rehearsal deterministic and idle.
+func WithConcurrentLoad(readers, writers int) Option {
+	return func(r *Runner) {
+		r.loadReaders = readers
+		r.loadWriters = writers
+	}
 }
 
 func New(eng engine.Engine, opts ...Option) *Runner {
@@ -192,12 +209,36 @@ func (r *Runner) Run(ctx context.Context, files []string) ([]MigrationResult, er
 		return nil, err
 	}
 
+	// Opt-in concurrent workload: a separate pool sized to the worker
+	// count so each background goroutine gets its own connection (each
+	// SetMaxOpenConns(1) pool above stays pinned as before).
+	var loadDB *sql.DB
+	if r.loadReaders+r.loadWriters > 0 {
+		loadDB, err = r.eng.Connect(ctx)
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = loadDB.Close() }()
+		loadDB.SetMaxOpenConns(r.loadReaders + r.loadWriters)
+		if r.dialect == engine.SQLite {
+			// SQLite has one write lock: load writers would otherwise
+			// make the migration's own writes fail with SQLITE_BUSY
+			// instead of waiting out a (short) writer transaction.
+			// The pool above is pinned to a single connection, so
+			// this pragma lands on the connection that runs the
+			// migration.
+			if _, err := db.ExecContext(ctx, "PRAGMA busy_timeout = 5000"); err != nil {
+				return nil, fmt.Errorf("set migration busy_timeout: %w", err)
+			}
+		}
+	}
+
 	results := make([]MigrationResult, 0, len(files))
 	befores := make([]map[string]schema.TableInfo, 0, len(files))
 	beforeFPs := make([]map[string]string, 0, len(files))
 	checksumUsed := make([]bool, 0, len(files))
 	for _, f := range files {
-		res, before, fp, used, err := r.applyMigration(ctx, db, samplerDB, migID, f)
+		res, before, fp, used, err := r.applyMigration(ctx, db, samplerDB, loadDB, migID, f)
 		results = append(results, res)
 		befores = append(befores, before)
 		beforeFPs = append(beforeFPs, fp)
@@ -216,7 +257,7 @@ func (r *Runner) Run(ctx context.Context, files []string) ([]MigrationResult, er
 // it through the one-connection runner, and returns the result plus the
 // pre-state snapshot for rollback verification. When checksum mode is on it
 // also returns content fingerprints of the pre-state.
-func (r *Runner) applyMigration(ctx context.Context, db, samplerDB *sql.DB, migID int64, file string) (MigrationResult, map[string]schema.TableInfo, map[string]string, bool, error) {
+func (r *Runner) applyMigration(ctx context.Context, db, samplerDB, loadDB *sql.DB, migID int64, file string) (MigrationResult, map[string]schema.TableInfo, map[string]string, bool, error) {
 	sqlText, err := os.ReadFile(file)
 	if err != nil {
 		return MigrationResult{}, nil, nil, false, err
@@ -233,7 +274,7 @@ func (r *Runner) applyMigration(ctx context.Context, db, samplerDB *sql.DB, migI
 	if useChecksum {
 		fp, fpErrs = schema.Fingerprints(ctx, db, r.dialect, before)
 	}
-	res := r.runOne(ctx, db, samplerDB, migID, before, file, string(sqlText))
+	res := r.runOne(ctx, db, samplerDB, loadDB, migID, before, file, string(sqlText))
 	if useChecksum {
 		keys := make([]string, 0, len(fpErrs))
 		for k := range fpErrs {
@@ -409,7 +450,7 @@ func findDownFile(up string) string {
 	return ""
 }
 
-func (r *Runner) runOne(ctx context.Context, db, samplerDB *sql.DB, migID int64, before map[string]schema.TableInfo, file, sqlText string) MigrationResult {
+func (r *Runner) runOne(ctx context.Context, db, samplerDB, loadDB *sql.DB, migID int64, before map[string]schema.TableInfo, file, sqlText string) MigrationResult {
 	res := MigrationResult{File: file}
 	sess := checks.Session{DB: db, Dialect: r.dialect}
 
@@ -427,6 +468,15 @@ func (r *Runner) runOne(ctx context.Context, db, samplerDB *sql.DB, migID int64,
 		defer wg.Done()
 		r.sampleLocks(ctx, samplerDB, migID, stop, &mu, seen, &res)
 	}()
+
+	// Opt-in concurrent workload runs only across statement execution:
+	// snapshots and fingerprints before/after stay contention-free, so
+	// load writes (value-preserving by construction) can neither skew
+	// row counts nor invalidate checksums.
+	var load *loadHandle
+	if loadDB != nil {
+		load = startLoad(ctx, loadDB, loadTargets(before, r.dialect), r.loadReaders, r.loadWriters)
+	}
 
 	// Execute statements one at a time: a single multi-statement Exec is
 	// wrapped in one implicit transaction on Postgres, which breaks
@@ -450,6 +500,9 @@ func (r *Runner) runOne(ctx context.Context, db, samplerDB *sql.DB, migID int64,
 			res.Duration = time.Since(start)
 			close(stop)
 			wg.Wait()
+			if load != nil {
+				res.Load = load.stop()
+			}
 			res.Err = err.Error()
 			r.postChecks(ctx, db, before, &res)
 			return res
@@ -460,6 +513,9 @@ func (r *Runner) runOne(ctx context.Context, db, samplerDB *sql.DB, migID int64,
 	res.Duration = time.Since(start)
 	close(stop)
 	wg.Wait()
+	if load != nil {
+		res.Load = load.stop()
+	}
 	res.RowsAffected = affected
 
 	r.postChecks(ctx, db, before, &res)

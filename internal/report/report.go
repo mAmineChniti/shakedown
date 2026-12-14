@@ -114,6 +114,12 @@ func renderText(w io.Writer, results []runner.MigrationResult, color bool) error
 			_, _ = fmt.Fprintf(w, "    %s %s on %s (granted=%v)%s\n",
 				paint(cDim, "lock:", color), l.Mode, l.Relation, l.Granted, waited)
 		}
+		if r.Load != nil {
+			_, _ = fmt.Fprintf(w, "    %s %s\n", paint(cDim, "load:", color),
+				paint(cDim, fmt.Sprintf("%d reader(s), %d writer(s) over %d table(s): %d queries, %d errors, max latency %s",
+					r.Load.Readers, r.Load.Writers, r.Load.Tables, r.Load.Queries, r.Load.Errors,
+					r.Load.MaxLatency.Round(1e3)), color))
+		}
 		for _, f := range r.Findings {
 			stmt := ""
 			if f.Statement > 0 {
@@ -194,6 +200,11 @@ func renderMarkdown(w io.Writer, results []runner.MigrationResult) error {
 		}
 		if r.LockSamples > 0 {
 			lines = append(lines, fmt.Sprintf("- lock samples: %d polls (immediate + adaptive 1ms-to-10ms interval + final sweep)", r.LockSamples))
+		}
+		if r.Load != nil {
+			lines = append(lines, fmt.Sprintf("- concurrent load: %d reader(s), %d writer(s) over %d table(s): %d queries, %d errors, max latency %s",
+				r.Load.Readers, r.Load.Writers, r.Load.Tables, r.Load.Queries, r.Load.Errors,
+				r.Load.MaxLatency.Round(1e3)))
 		}
 		for _, f := range r.Rollback {
 			lines = append(lines, fmt.Sprintf("- %s **rollback/%s**: %s%s",

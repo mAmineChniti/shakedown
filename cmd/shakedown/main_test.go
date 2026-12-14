@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -42,6 +44,31 @@ func TestValidateInputs(t *testing.T) {
 	}
 	if err := validateInputs([]string{filepath.Join(dir, "missing.sql")}, "", "", ""); err == nil {
 		t.Fatal("missing migration should be rejected before provisioning")
+	}
+}
+
+func TestRunRejectsNegativeConcurrentWorkers(t *testing.T) {
+	for _, args := range [][]string{
+		{"--concurrent-readers=-1", "mig.sql"},
+		{"--concurrent-writers=-2", "mig.sql"},
+		{"-r=-1", "mig.sql"},
+		{"-w=-1", "mig.sql"},
+	} {
+		var stdout, stderr bytes.Buffer
+		if code := run(args, &stdout, &stderr); code != 2 {
+			t.Errorf("run(%v) = %d, want 2 (stderr: %s)", args, code, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), ">= 0") {
+			t.Errorf("run(%v) stderr missing validation message: %q", args, stderr.String())
+		}
+	}
+}
+
+func TestExpandShorthandsConcurrentLoad(t *testing.T) {
+	got := expandShorthands([]string{"-r", "2", "-w=1"})
+	want := []string{"--concurrent-readers", "2", "--concurrent-writers=1"}
+	if strings.Join(got, " ") != strings.Join(want, " ") {
+		t.Errorf("expandShorthands = %v, want %v", got, want)
 	}
 }
 
