@@ -4,27 +4,33 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/mAmineChniti/shakedown/internal/engine"
 	"github.com/mAmineChniti/shakedown/internal/schema"
 )
 
 // RewriteCheck detects tables whose storage identity changed during the
 // migration — the dialect's definitive-ish signal that the table was
 // rewritten/rebuilt (Postgres relfilenode, SQLite rootpage, SQL Server
-// allocation units, MySQL tablespace id, Oracle segment id). Tables with
+// allocation units, MySQL tablespace id, Oracle data object id). Tables with
 // no storage token are skipped.
 type RewriteCheck struct{}
 
 func (RewriteCheck) Name() string { return "table-rewrite" }
 
-func (RewriteCheck) Analyze(_ context.Context, _ Session, before, after map[string]schema.TableInfo) []Finding {
+func (RewriteCheck) Analyze(_ context.Context, sess Session, before, after map[string]schema.TableInfo) []Finding {
 	var out []Finding
+	missing := 0
 	for key, b := range before {
 		a, ok := after[key]
 		if !ok {
 			continue // table dropped; handled elsewhere
 		}
 		bTok, aTok := storageToken(b), storageToken(a)
-		if bTok == "" || aTok == "" || bTok == aTok {
+		if bTok == "" || aTok == "" {
+			missing++
+			continue
+		}
+		if bTok == aTok {
 			continue
 		}
 		out = append(out, Finding{
@@ -36,7 +42,30 @@ func (RewriteCheck) Analyze(_ context.Context, _ Session, before, after map[stri
 				"on large tables prefer expand/contract migrations or online schema-change tooling",
 		})
 	}
+	if hint := storageTokenHint(sess.Dialect); missing > 0 && hint != "" {
+		out = append(out, Finding{
+			Check:      "table-rewrite",
+			Severity:   Info,
+			Message:    fmt.Sprintf("rewrite detection skipped for %d table(s) with no readable storage identity", missing),
+			Evidence:   "storage tokens unavailable",
+			Suggestion: hint,
+		})
+	}
 	return out
+}
+
+// storageTokenHint explains how to make the engine's storage identity
+// readable when rewrite detection has to skip a table.
+func storageTokenHint(d engine.Dialect) string {
+	switch d {
+	case engine.MySQL:
+		return "grant PROCESS to the scratch user so information_schema.innodb_tablespaces is readable; " +
+			"without it detection falls back to CREATE_TIME or is skipped"
+	case engine.Oracle:
+		return "grant SELECT_CATALOG_ROLE (or SELECT on DBA_OBJECTS) to the scratch user so data object ids are readable"
+	default:
+		return ""
+	}
 }
 
 func storageToken(t schema.TableInfo) string {

@@ -20,10 +20,10 @@ with migration/catalog evidence for engine-specific checks.
 | Engine | Versions | Scratch provisioning | Lock observation | Rewrite detection |
 |---|---|---|---|---|
 | PostgreSQL | 14+ (`--version 16`, `latest`, …) | Docker `postgres:X` or DSN | `pg_locks` sampling | `relfilenode` diff |
-| MySQL / MariaDB | MySQL 8.x; MariaDB 10.x/11.x (`8.4`, `mariadb:11.4`) | Docker `mysql:X`/`mariadb:X` or DSN | `performance_schema.metadata_locks` | tablespace id + `ALGORITHM=` |
+| MySQL / MariaDB | MySQL 8.x; MariaDB 10.x/11.x (`8.4`, `mariadb:11.4`) | Docker `mysql:X`/`mariadb:X` or DSN | `performance_schema.metadata_locks` | InnoDB tablespace id (or `CREATE_TIME` fallback) + `ALGORITHM=` |
 | SQLite | any | temp file (no Docker) | write-lock probe | `rootpage` diff |
 | SQL Server | 2019/2022 (`2022-latest`) | Docker `mssql/server:X` or DSN | `sys.dm_tran_locks` | allocation-unit diff |
-| Oracle | 23c (`23-slim-faststart`) | Docker `oracle-free:X` or DSN | `v$lock` sampling | segment-id diff |
+| Oracle | 23c (`23-slim-faststart`) | Docker `oracle-free:X` or DSN | `v$lock` sampling | `USER_OBJECTS`/`DBA_OBJECTS` data-object-id diff |
 
 ## What it checks
 
@@ -41,9 +41,14 @@ with migration/catalog evidence for engine-specific checks.
   [#1](https://github.com/mAmineChniti/shakedown/issues/1)).
 - **Table rewrites** — each engine supplies a storage identity per table
   (Postgres `relfilenode`, SQLite `rootpage`, SQL Server heap/clustered
-  allocation units, MySQL InnoDB tablespace id, Oracle segment id); a
-  change proves the table was rebuilt/rewritten. MySQL `ALGORITHM=`
-  clauses are additionally analyzed in the pre-flight check.
+  allocation units, MySQL InnoDB tablespace id, Oracle data object id); a
+  change proves the table was rebuilt/rewritten. MySQL tries
+  `innodb_tablespaces`, `innodb_tables`, and `innodb_sys_tables`, then
+  falls back to the privilege-free `CREATE_TIME`; Oracle reads
+  `user_objects` (no extra privilege) then `dba_objects`. Missing
+  identities produce an informational finding with the catalog grant
+  needed to restore full detection. MySQL `ALGORITHM=` clauses are
+  additionally analyzed in the pre-flight check.
 - **Data safety** — for supported, recognized DDL/DML, live `count(*)`
   probes run before execution to flag values discarded by `DROP COLUMN`,
   rows that violate supported `NOT NULL`/`UNIQUE`/`CHECK`/foreign-key
@@ -51,8 +56,9 @@ with migration/catalog evidence for engine-specific checks.
   `ADD COLUMN ... CHECK` against existing rows), values that cannot
   survive a narrowed type, rows destroyed by `DROP`/`TRUNCATE`, and rows
   matched by `DELETE`/`UPDATE` predicates — a `DELETE` without `WHERE`
-  that matches rows is critical. This is not a general SQL parser; see
-  limitations below.
+  that matches rows is critical. This is not a general SQL parser;
+  unrecognized exotic syntax is left to runtime execution and catalog
+  checks. The integration corpus exercises these shapes per engine.
 - **Analysis coverage** — dynamic execution (`EXEC`/`EXECUTE`/`PREPARE`/
   `sp_executesql`/`EXECUTE IMMEDIATE`) is extracted and run through the
   same data-safety probes whenever its SQL text is statically knowable:
@@ -231,7 +237,11 @@ shakedown init postgres 16
 If a database container starts but does not become ready, inspect it with
 `docker ps -a` and `docker logs <container>`. For external databases, use a
 local scratch DSN or pass `--allow-remote-scratch` only when the remote target
-is disposable.
+is disposable. For the deepest rewrite evidence on a `--dsn` database, grant
+the scratch user catalog access: MySQL `PROCESS` for the InnoDB tablespace
+views, Oracle `SELECT_CATALOG_ROLE` or `SELECT` on `DBA_OBJECTS`. Both engines
+fall back to privilege-free signals and report the coverage gap when even
+those are unreadable.
 
 ## Design notes
 
@@ -283,14 +293,6 @@ place), not fine print. Contributions are welcome; see
   verification proves the *down migrations* restore schema (plus row
   counts, plus values when checksummed). It cannot prove a
   backup/restore works — planned as an opt-in snapshot + restore drill.
-- **Best-effort rewrite tokens & parser shape coverage** —
-  [#5](https://github.com/mAmineChniti/shakedown/issues/5): rewrite
-  detection depends on each engine's storage identity being readable
-  (MySQL tablespace id and Oracle segment id are best-effort and
-  privilege-dependent; where unavailable, MySQL `ALGORITHM=` analysis
-  still applies). Covered preflight shapes are enumerated in *What it
-  checks*; unrecognized exotic syntax may be skipped by the probes
-  (runtime execution and catalog/row-count checks always run).
 
 ### Fundamental (by design)
 

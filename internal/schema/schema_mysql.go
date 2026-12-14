@@ -33,21 +33,42 @@ func snapshotMySQL(ctx context.Context, db *sql.DB) (map[string]TableInfo, error
 	return mysqlRowCounts(ctx, db, infos)
 }
 
-// mysqlStorageTokens records each table's InnoDB tablespace id from
-// information_schema.innodb_tablespaces. A table rebuild (e.g.
-// ALGORITHM=COPY) allocates a new tablespace, changing the id. Best
-// effort: servers/views without the column simply yield no token.
+// mysqlStorageTokens records each table's InnoDB tablespace id. A table
+// rebuild (e.g. ALGORITHM=COPY) allocates a new tablespace, changing the
+// id. The catalog view differs across MySQL/MariaDB versions and may be
+// unreadable without PROCESS, so try each known view and fall back to the
+// table's creation timestamp, which is readable without extra privileges
+// and changes when a table is recreated. Tables still without a token
+// simply carry none and rewrite detection reports the coverage gap.
 func mysqlStorageTokens(ctx context.Context, db *sql.DB, infos map[mysqlTableKey]*TableInfo) {
-	rows, err := db.QueryContext(ctx, `SELECT SPACE, NAME FROM information_schema.innodb_tablespaces`)
+	for _, query := range []string{
+		`SELECT SPACE, NAME FROM information_schema.innodb_tablespaces`,
+		`SELECT SPACE, NAME FROM information_schema.innodb_tables`,
+		`SELECT SPACE, NAME FROM information_schema.innodb_sys_tables`,
+	} {
+		if mysqlTablespaceTokens(ctx, db, infos, query) {
+			break
+		}
+	}
+	// Fill any remaining tables (e.g. MyISAM) with the privilege-free
+	// fallback rather than leaving them without a token.
+	mysqlCreateTimeTokens(ctx, db, infos)
+}
+
+// mysqlTablespaceTokens merges tablespace ids from one catalog view into
+// infos and reports whether it matched any table.
+func mysqlTablespaceTokens(ctx context.Context, db *sql.DB, infos map[mysqlTableKey]*TableInfo, query string) bool {
+	rows, err := db.QueryContext(ctx, query)
 	if err != nil {
-		return
+		return false
 	}
 	defer func() { _ = rows.Close() }()
+	found := false
 	for rows.Next() {
 		var space int64
 		var name string
 		if err := rows.Scan(&space, &name); err != nil {
-			return
+			return found
 		}
 		// NAME is "<schema>/<table>" with "/" and "\" in identifiers
 		// escaped as @002f / @005c.
@@ -57,8 +78,41 @@ func mysqlStorageTokens(ctx context.Context, db *sql.DB, infos map[mysqlTableKey
 			continue
 		}
 		key := mysqlTableKey{unescaped[:i], unescaped[i+1:]}
-		if info, ok := infos[key]; ok {
+		if info, ok := infos[key]; ok && info.RewriteToken == "" {
 			info.RewriteToken = fmt.Sprintf("tablespace:%d", space)
+			found = true
+		}
+	}
+	return found
+}
+
+// mysqlCreateTimeTokens is the privilege-free fallback: CREATE_TIME
+// changes when a table is recreated by a rebuild. Its one-second
+// resolution can miss two rebuilds in the same second, but it still
+// covers environments where the InnoDB views are unreadable.
+func mysqlCreateTimeTokens(ctx context.Context, db *sql.DB, infos map[mysqlTableKey]*TableInfo) {
+	rows, err := db.QueryContext(ctx, `
+		SELECT table_schema, table_name,
+		       DATE_FORMAT(create_time, '%Y%m%d%H%i%s')
+		FROM information_schema.tables
+		WHERE table_type = 'BASE TABLE'
+		  AND create_time IS NOT NULL
+		  AND table_schema NOT IN ('mysql', 'information_schema', 'performance_schema', 'sys')`)
+	if err != nil {
+		return
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var key mysqlTableKey
+		var created sql.NullString
+		if err := rows.Scan(&key.schema, &key.name, &created); err != nil {
+			return
+		}
+		if !created.Valid {
+			continue
+		}
+		if info, ok := infos[key]; ok && info.RewriteToken == "" {
+			info.RewriteToken = "created:" + created.String
 		}
 	}
 }
