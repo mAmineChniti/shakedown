@@ -62,13 +62,15 @@ with migration/catalog evidence for engine-specific checks.
 - **Analysis coverage** — dynamic execution (`EXEC`/`EXECUTE`/`PREPARE`/
   `sp_executesql`/`EXECUTE IMMEDIATE`) is extracted and run through the
   same data-safety probes whenever its SQL text is statically knowable:
-  string literals, variables assigned a literal earlier (including
-  PL/pgSQL `DECLARE ... :=`), `+`/`||` concatenations of resolvable
-  operands (including `QUOTENAME(...)`), and Postgres `format()` calls
-  whose placeholders and arguments all resolve. Only truly opaque
-  dynamic SQL (computed names, catalog-driven SQL, external procedure
-  bodies) produces an informational coverage finding
-  (tracking: [#3](https://github.com/mAmineChniti/shakedown/issues/3)).
+  string literals, variables assigned a literal or simple constant
+  expression (including PL/pgSQL `DECLARE ... :=`, `:=`, `SET @x = ...`,
+  and `SELECT ... INTO`), `+`/`||` concatenations of resolvable operands
+  (including `QUOTENAME`), `CONCAT`, `UPPER`/`LOWER`/`TRIM`/`REPLACE`/
+  `CAST`-style constants, Postgres `format()` calls, and stored routine
+  bodies readable from `pg_proc`, `information_schema.routines`,
+  `sys.sql_modules`, or `user_source`. Truly opaque dynamic SQL (names
+  computed from runtime data or catalog lookups, or routine bodies the
+  scratch user cannot read) produces an informational coverage finding.
 - **Per-statement attribution** — multi-statement files report rows
   affected, duration, and errors per statement (findings carry the
   statement number), not just a summed total.
@@ -282,12 +284,6 @@ place), not fine print. Contributions are welcome; see
   proven and rehearsal-observed wait times are reported, but contention
   under real concurrent traffic is not reproduced. Planned: an opt-in
   concurrent reader/writer load mode during rehearsal.
-- **Opaque dynamic SQL is flagged, not parsed** —
-  [#3](https://github.com/mAmineChniti/shakedown/issues/3): dynamic SQL is
-  probed when statically knowable (literal, assigned variable,
-  resolvable concatenation/`QUOTENAME`, resolvable `format()`). SQL
-  computed from expressions or catalog lookups, and SQL inside external
-  procedures, still produces only an informational coverage finding.
 - **Snapshot/restore drill** —
   [#4](https://github.com/mAmineChniti/shakedown/issues/4): rollback
   verification proves the *down migrations* restore schema (plus row
@@ -296,6 +292,10 @@ place), not fine print. Contributions are welcome; see
 
 ### Fundamental (by design)
 
+- **Runtime-only dynamic SQL remains opaque.** SQL whose text depends on
+  column or catalog values at execution time cannot be inspected
+  statically, and routine bodies the scratch user cannot read are opaque;
+  both produce an informational analysis-coverage finding.
 - **Rollback cannot un-destroy data.** If an up migration drops a column,
   its down migration can recreate the column but not the discarded values.
   `--checksum` (or the small-database auto-checksum) proves values are

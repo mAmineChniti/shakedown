@@ -30,3 +30,6 @@ INSERT INTO payments (order_id, amount) SELECT id, total FROM orders;
   SELECT 1 g UNION ALL SELECT g+1 FROM seq WHERE g < 5000
 )
 INSERT INTO logs (message) SELECT 'log ' + CAST(g AS NVARCHAR) FROM seq OPTION (MAXRECURSION 10000);
+
+IF OBJECT_ID('dbo.drop_logs_proc', 'P') IS NOT NULL DROP PROCEDURE dbo.drop_logs_proc;
+CREATE PROCEDURE dbo.drop_logs_proc AS EXEC('DROP TABLE logs');

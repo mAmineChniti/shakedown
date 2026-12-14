@@ -23,3 +23,8 @@ SELECT id, total FROM orders;
 
 INSERT INTO logs (message)
 SELECT 'log ' || g FROM generate_series(1, 5000) g;
+
+CREATE PROCEDURE drop_logs_proc() LANGUAGE plpgsql AS $$
+BEGIN
+  EXECUTE 'DROP TABLE logs';
+END $$;
