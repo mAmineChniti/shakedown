@@ -188,6 +188,8 @@ The flags build the **starting state** the migrations run against:
 | `--no-interactive` | | Disable the interactive wizard (use flags only) |
 | `--checksum` | `-c` | Fingerprint table contents; verify values restored after rollback (auto-enabled when the scratch DB totals ≤100,000 rows) |
 | `--require-rollback` | | Missing down migration is critical instead of informational |
+| `--concurrent-readers` | `-r` | Background reader workers during rehearsal (`SELECT COUNT(*)` loops); 0 = off (default) |
+| `--concurrent-writers` | `-w` | Background writer workers during rehearsal (value-preserving `UPDATE` transactions); 0 = off (default) |
 
 So this command:
 
@@ -279,11 +281,13 @@ place), not fine print. Contributions are welcome; see
   `lock_samples` poll count. SQLite's probe detects the database write
   lock being held, not per-table lock modes; Oracle sampling needs catalog
   privileges (`v$lock`) and is best-effort.
-- **No production workload in scratch databases** —
-  [#2](https://github.com/mAmineChniti/shakedown/issues/2): lock *modes* are
-  proven and rehearsal-observed wait times are reported, but contention
-  under real concurrent traffic is not reproduced. Planned: an opt-in
-  concurrent reader/writer load mode during rehearsal.
+- **Synthetic load only, no production traffic** — `--concurrent-readers`
+  / `--concurrent-writers` (off by default) run background `SELECT COUNT(*)`
+  readers and value-preserving `UPDATE` writers against the pre-migration
+  tables while each migration executes, so contention and load-induced lock
+  waits surface in the report (per-migration load stats in text/JSON/
+  markdown). This reproduces contention classes, not your production query
+  mix or traffic shape.
 - **Snapshot/restore drill** —
   [#4](https://github.com/mAmineChniti/shakedown/issues/4): rollback
   verification proves the *down migrations* restore schema (plus row

@@ -98,6 +98,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 	noInteractive := fs.Bool("no-interactive", false, "disable the interactive setup wizard (use flags only)")
 	checksum := fs.Bool("checksum", false, "verify table contents (not just row counts) are restored after rollback")
 	requireRollback := fs.Bool("require-rollback", false, "fail when a migration has no paired down migration")
+	loadReaders := fs.Int("concurrent-readers", 0, "background reader workers during rehearsal (0 = off) (-r)")
+	loadWriters := fs.Int("concurrent-writers", 0, "background writer workers during rehearsal (0 = off) (-w)")
 
 	if err := fs.Parse(expandShorthands(args)); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -133,6 +135,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 		writeCLIError(stderr, fmt.Errorf("invalid --format %q", *format))
 		return 2
 	}
+	if *loadReaders < 0 || *loadWriters < 0 {
+		writeCLIError(stderr, fmt.Errorf("concurrent worker counts must be >= 0 (got readers=%d, writers=%d)", *loadReaders, *loadWriters))
+		return 2
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -160,14 +166,14 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}
 	}()
 
-	return executeMigrations(ctx, eng, files, *checksum, *requireRollback, *format, threshold, stdout, stderr)
+	return executeMigrations(ctx, eng, files, *checksum, *requireRollback, *loadReaders, *loadWriters, *format, threshold, stdout, stderr)
 }
 
 // executeMigrations runs the rehearsal, renders the report, and maps the
 // outcome to the process exit code: 2 for tool errors, 1 for a failed
 // migration or findings at/above the severity threshold, else 0.
-func executeMigrations(ctx context.Context, eng engine.Engine, files []string, checksum, requireRollback bool, format string, threshold checks.Severity, stdout, stderr io.Writer) int {
-	r := runner.New(eng, runner.WithChecksum(checksum), runner.WithRequireRollback(requireRollback))
+func executeMigrations(ctx context.Context, eng engine.Engine, files []string, checksum, requireRollback bool, loadReaders, loadWriters int, format string, threshold checks.Severity, stdout, stderr io.Writer) int {
+	r := runner.New(eng, runner.WithChecksum(checksum), runner.WithRequireRollback(requireRollback), runner.WithConcurrentLoad(loadReaders, loadWriters))
 	results, runErr := r.Run(ctx, files)
 
 	if err := report.Render(stdout, results, format); err != nil {
@@ -342,6 +348,8 @@ Flags:
   --checksum             verify table contents restored after rollback
                          (content hashes, not just row counts)
   --require-rollback     fail when a migration has no paired down migration
+  --concurrent-readers N background reader workers during rehearsal (0 = off)
+  --concurrent-writers N background writer workers during rehearsal (0 = off)
 
 Examples:
   shakedown --version 16 --baseline schema.sql migrations/
@@ -358,12 +366,13 @@ Exit codes: 0 clean, 1 findings >= --min-severity, 2 tool/input error.
 
 // expandShorthands rewrites single-letter flags to their long forms:
 // -e engine, -v version, -d dsn, -b baseline, -D data, -s stats,
-// -f format, -m min-severity, -c checksum. Supports "-f json" and "-f=json".
+// -f format, -m min-severity, -c checksum, -r concurrent-readers,
+// -w concurrent-writers. Supports "-f json" and "-f=json".
 func expandShorthands(args []string) []string {
 	long := map[byte]string{
 		'e': "engine", 'v': "version", 'd': "dsn", 'b': "baseline",
 		'D': "data", 's': "stats", 'f': "format", 'm': "min-severity",
-		'c': "checksum",
+		'c': "checksum", 'r': "concurrent-readers", 'w': "concurrent-writers",
 	}
 	out := make([]string, 0, len(args))
 	for i := range len(args) {
