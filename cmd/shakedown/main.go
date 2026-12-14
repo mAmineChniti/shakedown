@@ -100,6 +100,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	requireRollback := fs.Bool("require-rollback", false, "fail when a migration has no paired down migration")
 	loadReaders := fs.Int("concurrent-readers", 0, "background reader workers during rehearsal (0 = off) (-r)")
 	loadWriters := fs.Int("concurrent-writers", 0, "background writer workers during rehearsal (0 = off) (-w)")
+	restoreDrill := fs.Bool("restore-drill", false, "dump the pre-migration state with native tooling, restore it side-by-side afterwards, and verify it matches")
 
 	if err := fs.Parse(expandShorthands(args)); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -166,14 +167,14 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}
 	}()
 
-	return executeMigrations(ctx, eng, files, *checksum, *requireRollback, *loadReaders, *loadWriters, *format, threshold, stdout, stderr)
+	return executeMigrations(ctx, eng, files, *checksum, *requireRollback, *loadReaders, *loadWriters, *restoreDrill, *format, threshold, stdout, stderr)
 }
 
 // executeMigrations runs the rehearsal, renders the report, and maps the
 // outcome to the process exit code: 2 for tool errors, 1 for a failed
 // migration or findings at/above the severity threshold, else 0.
-func executeMigrations(ctx context.Context, eng engine.Engine, files []string, checksum, requireRollback bool, loadReaders, loadWriters int, format string, threshold checks.Severity, stdout, stderr io.Writer) int {
-	r := runner.New(eng, runner.WithChecksum(checksum), runner.WithRequireRollback(requireRollback), runner.WithConcurrentLoad(loadReaders, loadWriters))
+func executeMigrations(ctx context.Context, eng engine.Engine, files []string, checksum, requireRollback bool, loadReaders, loadWriters int, restoreDrill bool, format string, threshold checks.Severity, stdout, stderr io.Writer) int {
+	r := runner.New(eng, runner.WithChecksum(checksum), runner.WithRequireRollback(requireRollback), runner.WithConcurrentLoad(loadReaders, loadWriters), runner.WithRestoreDrill(restoreDrill))
 	results, runErr := r.Run(ctx, files)
 
 	if err := report.Render(stdout, results, format); err != nil {
@@ -350,6 +351,8 @@ Flags:
   --require-rollback     fail when a migration has no paired down migration
   --concurrent-readers N background reader workers during rehearsal (0 = off)
   --concurrent-writers N background writer workers during rehearsal (0 = off)
+  --restore-drill        dump pre-migration state, restore it afterwards
+                         into a side database, and verify it matches
 
 Examples:
   shakedown --version 16 --baseline schema.sql migrations/

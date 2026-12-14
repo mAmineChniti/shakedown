@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"os/exec"
 	"strings"
 )
 
@@ -61,6 +62,68 @@ type Engine interface {
 	// Teardown destroys the scratch database/container. Must be safe to
 	// call multiple times and after partial startup failures.
 	Teardown(ctx context.Context) error
+}
+
+// BackupEngine is optionally implemented by engines that can snapshot
+// the scratch database with engine-native tooling and restore it into
+// a fresh drill database on the same server. The runner uses it for
+// the opt-in restore drill; engines without native side-by-side
+// restore (SQL Server scratch state lives in master, Oracle needs
+// Data Pump directory privileges) simply don't implement it.
+type BackupEngine interface {
+	// DumpTo writes a backup of the scratch database to path (a host
+	// filesystem path, replaced if it exists).
+	DumpTo(ctx context.Context, path string) error
+	// RestoreTo creates a new drill database, restores the backup at
+	// path into it, and returns an open pool to the drill database
+	// plus a cleanup function (close the pool, drop the drill
+	// database). The caller owns cleanup.
+	RestoreTo(ctx context.Context, path string) (*sql.DB, func() error, error)
+}
+
+// DockerExec runs a command inside a container (used by backup tooling
+// that ships in the engine image rather than on the host), streaming
+// stdin/stdout through. env entries are passed as `docker exec -e`
+// flags (before the container name, as the CLI requires). Stderr is
+// captured for error reporting.
+func DockerExec(ctx context.Context, container string, stdin io.Reader, stdout io.Writer, env []string, args ...string) error {
+	full := []string{"exec"}
+	if stdin != nil {
+		full = append(full, "-i")
+	}
+	for _, kv := range env {
+		full = append(full, "-e", kv)
+	}
+	full = append(full, container)
+	full = append(full, args...)
+	cmd := exec.CommandContext(ctx, "docker", full...)
+	cmd.Stdin = stdin
+	cmd.Stdout = stdout
+	var errBuf strings.Builder
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		detail := strings.TrimSpace(errBuf.String())
+		if detail == "" {
+			detail = err.Error()
+		}
+		// Only the binary name — args may carry credentials.
+		bin := ""
+		if len(args) > 0 {
+			bin = args[0] + " "
+		}
+		return fmt.Errorf("docker exec %s %s: %s", container, bin, detail)
+	}
+	return nil
+}
+
+// RequireTool resolves a backup tool (pg_dump, mysqldump, ...) on PATH,
+// returning a clear error the restore drill can report as a skip.
+func RequireTool(name string) (string, error) {
+	path, err := exec.LookPath(name)
+	if err != nil {
+		return "", fmt.Errorf("%s not found on PATH (needed for the restore drill): %w", name, err)
+	}
+	return path, nil
 }
 
 // ValidateDSNHost refuses non-local DSN hosts unless explicitly allowed.

@@ -76,6 +76,7 @@ type Runner struct {
 	requireRollback bool
 	loadReaders     int
 	loadWriters     int
+	restoreDrill    bool
 }
 
 // Option configures a Runner.
@@ -121,6 +122,16 @@ func WithConcurrentLoad(readers, writers int) Option {
 		r.loadReaders = readers
 		r.loadWriters = writers
 	}
+}
+
+// WithRestoreDrill enables the snapshot/restore drill: before any
+// migration runs, the initial state is dumped with engine-native
+// tooling (pg_dump, mysqldump, VACUUM INTO); after the migrations, the
+// dump is restored into a side database and verified against the
+// pre-migration snapshot. Engines without side-by-side restore get an
+// informational skip finding instead of failing the run.
+func WithRestoreDrill(enabled bool) Option {
+	return func(r *Runner) { r.restoreDrill = enabled }
 }
 
 func New(eng engine.Engine, opts ...Option) *Runner {
@@ -233,10 +244,19 @@ func (r *Runner) Run(ctx context.Context, files []string) ([]MigrationResult, er
 		}
 	}
 
+	// Opt-in restore drill: dump the initial state before anything
+	// mutates it. Setup problems degrade to a skip finding, never a
+	// failed run.
+	var drill *restoreDrill
+	if r.restoreDrill {
+		drill = setupRestoreDrill(ctx, r.eng, db, r.dialect)
+	}
+
 	results := make([]MigrationResult, 0, len(files))
 	befores := make([]map[string]schema.TableInfo, 0, len(files))
 	beforeFPs := make([]map[string]string, 0, len(files))
 	checksumUsed := make([]bool, 0, len(files))
+	var loopErr error
 	for _, f := range files {
 		res, before, fp, used, err := r.applyMigration(ctx, db, samplerDB, loadDB, migID, f)
 		results = append(results, res)
@@ -244,8 +264,19 @@ func (r *Runner) Run(ctx context.Context, files []string) ([]MigrationResult, er
 		beforeFPs = append(beforeFPs, fp)
 		checksumUsed = append(checksumUsed, used)
 		if err != nil {
-			return results, err
+			loopErr = err
+			break
 		}
+	}
+
+	if drill != nil {
+		if len(results) == 0 {
+			results = append(results, MigrationResult{File: "(restore drill)"})
+		}
+		results[0].Findings = append(results[0].Findings, drill.restoreAndCompare(ctx)...)
+	}
+	if loopErr != nil {
+		return results, loopErr
 	}
 
 	r.verifyAllRollbacks(ctx, db, files, befores, beforeFPs, checksumUsed, results)
