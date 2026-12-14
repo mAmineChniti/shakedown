@@ -190,6 +190,7 @@ The flags build the **starting state** the migrations run against:
 | `--require-rollback` | | Missing down migration is critical instead of informational |
 | `--concurrent-readers` | `-r` | Background reader workers during rehearsal (`SELECT COUNT(*)` loops); 0 = off (default) |
 | `--concurrent-writers` | `-w` | Background writer workers during rehearsal (value-preserving `UPDATE` transactions); 0 = off (default) |
+| `--restore-drill` | | Dump the pre-migration state with engine-native tooling (`pg_dump`, `mysqldump`, `VACUUM INTO`), restore it into a side database after the migrations, and verify schema + contents match |
 
 So this command:
 
@@ -288,11 +289,15 @@ place), not fine print. Contributions are welcome; see
   waits surface in the report (per-migration load stats in text/JSON/
   markdown). This reproduces contention classes, not your production query
   mix or traffic shape.
-- **Snapshot/restore drill** —
-  [#4](https://github.com/mAmineChniti/shakedown/issues/4): rollback
-  verification proves the *down migrations* restore schema (plus row
-  counts, plus values when checksummed). It cannot prove a
-  backup/restore works — planned as an opt-in snapshot + restore drill.
+- **Restore drill is engine-native and opt-in** — `--restore-drill`
+  dumps the pre-migration state (`pg_dump`/`pg_restore`, `mysqldump`/
+  `mysql`, SQLite `VACUUM INTO`; host binaries or in-container tools),
+  restores it into a side database after the migrations, and verifies
+  schema and contents match the initial snapshot — proving the
+  backup/restore path itself, complementing (not replacing) rollback
+  verification. SQL Server (scratch state lives in `master`, which
+  cannot be restored side-by-side) and Oracle (Data Pump needs
+  DIRECTORY privileges) skip with an informational finding.
 
 ### Fundamental (by design)
 

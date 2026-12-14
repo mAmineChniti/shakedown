@@ -122,6 +122,7 @@ func mysqlTables(ctx context.Context, db *sql.DB) (map[mysqlTableKey]*TableInfo,
 		SELECT table_schema, table_name
 		FROM information_schema.tables
 		WHERE table_type = 'BASE TABLE'
+		  AND table_schema = DATABASE()
 		  AND table_schema NOT IN ('mysql', 'information_schema', 'performance_schema', 'sys')`)
 	if err != nil {
 		return nil, err
