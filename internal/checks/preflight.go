@@ -21,7 +21,7 @@ func (d DataSafety) Name() string { return "data-safety" }
 var (
 	reIFEXISTS   = regexp.MustCompile(`(?i)^IF\s+EXISTS\s+`)
 	reAlterType  = regexp.MustCompile(`(?i)\bTYPE\s+(.+?)(?:\s+USING\b|\s+COLLATE\b|$)`)
-	reVarcharLen = regexp.MustCompile(`(?i)^(?:var)?char(?:acter)?\s*(?:varying)?\s*\(\s*(\d+)\s*\)`)
+	reVarcharLen = regexp.MustCompile(`(?i)^(?:n?var)?char2?(?:acter)?\s*(?:varying)?\s*\(\s*(\d+)\s*\)`)
 	reAlgorithm  = regexp.MustCompile(`(?i)ALGORITHM\s*=\s*(\w+)`)
 	reFK         = regexp.MustCompile(`(?i)FOREIGN\s+KEY\s*\(([^)]+)\)\s*REFERENCES\s+(\S+)\s*\(([^)]+)\)`)
 )

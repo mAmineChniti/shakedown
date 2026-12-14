@@ -247,3 +247,38 @@ func TestRewriteCheckStorageToken(t *testing.T) {
 		t.Fatalf("identical snapshots must be silent, got %+v", fs)
 	}
 }
+
+func TestRewriteCheckStorageTokenHint(t *testing.T) {
+	before := map[string]schema.TableInfo{
+		"main.users": {Name: "users"},
+	}
+	after := map[string]schema.TableInfo{
+		"main.users": {Name: "users"},
+	}
+	fs := (RewriteCheck{}).Analyze(context.Background(), Session{Dialect: engine.MySQL}, before, after)
+	if len(fs) != 1 || fs[0].Severity != Info || !strings.Contains(fs[0].Suggestion, "PROCESS") {
+		t.Fatalf("expected MySQL privilege hint, got %+v", fs)
+	}
+	// Dialects without a privilege hint stay silent rather than noisy.
+	if fs := (RewriteCheck{}).Analyze(context.Background(), Session{Dialect: engine.Postgres}, before, after); len(fs) != 0 {
+		t.Fatalf("postgres token-less tables should be silent, got %+v", fs)
+	}
+}
+
+func TestVarcharLengthPatternCoversOracleAliases(t *testing.T) {
+	for _, tc := range []struct {
+		typ  string
+		want string
+	}{
+		{"varchar(10)", "10"},
+		{"VARCHAR2(10)", "10"},
+		{"NVARCHAR2(10)", "10"},
+		{"char(1)", "1"},
+		{"character varying(64)", "64"},
+	} {
+		m := reVarcharLen.FindStringSubmatch(tc.typ)
+		if m == nil || m[1] != tc.want {
+			t.Errorf("reVarcharLen(%q) = %v, want length %s", tc.typ, m, tc.want)
+		}
+	}
+}

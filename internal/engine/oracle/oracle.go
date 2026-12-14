@@ -132,8 +132,9 @@ func (e *Engine) setupUser(ctx context.Context) error {
 			}
 		}
 	}
-	// Best effort: catalog role so the lock sampler can read v$lock.
-	// Failure only means no lock sampling, never a failed rehearsal.
+	// Best effort: catalog role for v$lock sampling and DBA_SEGMENTS
+	// rewrite tokens. Failure only degrades those signals, never fails the
+	// rehearsal (USER_SEGMENTS remains readable without it).
 	_, _ = db.ExecContext(ctx, fmt.Sprintf("GRANT SELECT_CATALOG_ROLE TO %s", scratchUser))
 	return nil
 }
