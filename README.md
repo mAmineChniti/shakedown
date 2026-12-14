@@ -37,8 +37,7 @@ with migration/catalog evidence for engine-specific checks.
   fast migrations are not lost between coarse polls), then every 10ms,
   and once more at completion; the report includes the poll count
   (`lock_samples`) behind the observations, and sub-millisecond locks can
-  still fall between samples (tracked:
-  [#1](https://github.com/mAmineChniti/shakedown/issues/1)).
+  still fall between samples.
 - **Table rewrites** — each engine supplies a storage identity per table
   (Postgres `relfilenode`, SQLite `rootpage`, SQL Server heap/clustered
   allocation units, MySQL InnoDB tablespace id, Oracle data object id); a
@@ -89,6 +88,14 @@ with migration/catalog evidence for engine-specific checks.
   verified. Missing down migrations are reported as
   informational, not errors — pass `--require-rollback` to make them
   critical instead.
+- **Concurrent load (opt-in)** — `--concurrent-readers`/`--concurrent-writers`
+  run background `SELECT COUNT(*)` readers and value-preserving `UPDATE`
+  writers against the pre-migration tables while each migration executes,
+  so contention and load-induced lock waits surface in the report.
+- **Restore drill (opt-in)** — `--restore-drill` dumps the pre-migration
+  state with engine-native tooling, restores it into a side database after
+  the migrations, and verifies schema and contents match the initial
+  snapshot.
 - **Image pulls** — before starting a scratch container (and in
   `shakedown init`), shakedown runs `docker pull` itself and streams
   progress: per-layer percentages, an elapsed-time heartbeat while a
@@ -110,7 +117,7 @@ chmod +x shakedown_linux_amd64
 [Releases](https://github.com/mAmineChniti/shakedown/releases) and install:
 
 ```bash
-sudo dpkg -i shakedown_0.3.8_amd64.deb
+sudo dpkg -i shakedown_0.4.0_amd64.deb
 ```
 
 **Arch Linux (AUR)** — via `yay` (or any AUR helper):
@@ -263,18 +270,14 @@ those are unreadable.
   probes are implemented per engine behind `engine.Dialect`; there is no
   pretend-universal SQL.
 
-## Known limitations & tracked improvements
+## Known limitations
 
 shakedown verifies schema/data effects and lock behavior of migrations; it
-does not verify application logic. The remaining limitations are tracked
-below — each is a marked improvement item (with mitigations already in
-place), not fine print. Contributions are welcome; see
-[CONTRIBUTING.md](CONTRIBUTING.md).
+does not verify application logic. The limitations below are documented
+with the mitigations already in place, not fine print. Contributions are
+welcome; see [CONTRIBUTING.md](CONTRIBUTING.md).
 
-### Tracked improvements
-
-- **Sub-millisecond locks can be missed** —
-  [#1](https://github.com/mAmineChniti/shakedown/issues/1): lock sampling
+- **Sub-millisecond locks can be missed** — lock sampling
   is polling (immediate sample, then 1ms for the first 100ms, then every
   10ms, plus a final sweep). Locks held for less than the active interval
   can fall between polls. Mitigations in place: wait times are measured
@@ -309,8 +312,9 @@ place), not fine print. Contributions are welcome; see
   its down migration can recreate the column but not the discarded values.
   `--checksum` (or the small-database auto-checksum) proves values are
   back *when the down migration restores them*; it cannot resurrect what
-  was destroyed. The restore-drill enhancement above is the planned
-  complement, not a replacement.
+  was destroyed. `--restore-drill` complements this by verifying the
+  backup/restore path itself; it is not a replacement for rollback
+  verification.
 - **Fingerprints prove multiset equality, not live-restore equivalence.**
   `--checksum` compares sorted per-row hashes of table contents before
   and after rollback. That proves the same values came back (order
