@@ -11,7 +11,7 @@ import (
 // RewriteCheck detects tables whose storage identity changed during the
 // migration — the dialect's definitive-ish signal that the table was
 // rewritten/rebuilt (Postgres relfilenode, SQLite rootpage, SQL Server
-// allocation units, MySQL tablespace id, Oracle segment id). Tables with
+// allocation units, MySQL tablespace id, Oracle data object id). Tables with
 // no storage token are skipped.
 type RewriteCheck struct{}
 
@@ -62,7 +62,7 @@ func storageTokenHint(d engine.Dialect) string {
 		return "grant PROCESS to the scratch user so information_schema.innodb_tablespaces is readable; " +
 			"without it detection falls back to CREATE_TIME or is skipped"
 	case engine.Oracle:
-		return "grant SELECT_CATALOG_ROLE (or SELECT on DBA_SEGMENTS) to the scratch user so segment ids are readable"
+		return "grant SELECT_CATALOG_ROLE (or SELECT on DBA_OBJECTS) to the scratch user so data object ids are readable"
 	default:
 		return ""
 	}

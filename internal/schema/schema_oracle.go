@@ -27,23 +27,25 @@ func snapshotOracle(ctx context.Context, db *sql.DB) (map[string]TableInfo, erro
 	return oracleRowCounts(ctx, db, names, infos)
 }
 
-// oracleStorageTokens records each table's segment id. ALTER TABLE ...
-// MOVE / rebuild allocates a new segment, changing the id. user_segments
-// needs no catalog privilege and covers the scratch user's own tables;
-// dba_segments is a best-effort fallback for environments where the
-// caller has catalog access but the segment owner differs from USER.
-// Tables without a readable token simply carry no token and rewrite
+// oracleStorageTokens records each table's data object id. ALTER TABLE ...
+// MOVE / rebuild allocates a new segment, changing the data object id.
+// user_objects needs no catalog privilege and covers the scratch user's
+// own tables; dba_objects is a best-effort fallback for environments
+// where the caller has catalog access but the table owner differs from
+// USER. Tables without a readable token simply carry no token and rewrite
 // detection reports the coverage gap.
 func oracleStorageTokens(ctx context.Context, db *sql.DB, infos map[string]*TableInfo) {
-	oracleSegmentTokens(ctx, db, infos,
-		`SELECT segment_name, segment_id FROM user_segments WHERE segment_type = 'TABLE'`)
-	oracleSegmentTokens(ctx, db, infos,
-		`SELECT segment_name, segment_id FROM dba_segments WHERE segment_type = 'TABLE' AND owner = USER`)
+	oracleDataObjectTokens(ctx, db, infos,
+		`SELECT object_name, data_object_id FROM user_objects
+		 WHERE object_type = 'TABLE' AND data_object_id IS NOT NULL`)
+	oracleDataObjectTokens(ctx, db, infos,
+		`SELECT object_name, data_object_id FROM dba_objects
+		 WHERE object_type = 'TABLE' AND owner = USER AND data_object_id IS NOT NULL`)
 }
 
-// oracleSegmentTokens merges segment ids from one catalog view into infos,
-// leaving tables that already have a token untouched.
-func oracleSegmentTokens(ctx context.Context, db *sql.DB, infos map[string]*TableInfo, query string) {
+// oracleDataObjectTokens merges data object ids from one catalog view into
+// infos, leaving tables that already have a token untouched.
+func oracleDataObjectTokens(ctx context.Context, db *sql.DB, infos map[string]*TableInfo, query string) {
 	rows, err := db.QueryContext(ctx, query)
 	if err != nil {
 		return
@@ -56,7 +58,7 @@ func oracleSegmentTokens(ctx context.Context, db *sql.DB, infos map[string]*Tabl
 			return
 		}
 		if info, ok := infos[name]; ok && info.RewriteToken == "" {
-			info.RewriteToken = fmt.Sprintf("segment:%d", id)
+			info.RewriteToken = fmt.Sprintf("dataobj:%d", id)
 		}
 	}
 }

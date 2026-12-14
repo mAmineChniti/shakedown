@@ -23,7 +23,7 @@ with migration/catalog evidence for engine-specific checks.
 | MySQL / MariaDB | MySQL 8.x; MariaDB 10.x/11.x (`8.4`, `mariadb:11.4`) | Docker `mysql:X`/`mariadb:X` or DSN | `performance_schema.metadata_locks` | InnoDB tablespace id (or `CREATE_TIME` fallback) + `ALGORITHM=` |
 | SQLite | any | temp file (no Docker) | write-lock probe | `rootpage` diff |
 | SQL Server | 2019/2022 (`2022-latest`) | Docker `mssql/server:X` or DSN | `sys.dm_tran_locks` | allocation-unit diff |
-| Oracle | 23c (`23-slim-faststart`) | Docker `oracle-free:X` or DSN | `v$lock` sampling | `USER_SEGMENTS`/`DBA_SEGMENTS` segment-id diff |
+| Oracle | 23c (`23-slim-faststart`) | Docker `oracle-free:X` or DSN | `v$lock` sampling | `USER_OBJECTS`/`DBA_OBJECTS` data-object-id diff |
 
 ## What it checks
 
@@ -41,11 +41,11 @@ with migration/catalog evidence for engine-specific checks.
   [#1](https://github.com/mAmineChniti/shakedown/issues/1)).
 - **Table rewrites** — each engine supplies a storage identity per table
   (Postgres `relfilenode`, SQLite `rootpage`, SQL Server heap/clustered
-  allocation units, MySQL InnoDB tablespace id, Oracle segment id); a
+  allocation units, MySQL InnoDB tablespace id, Oracle data object id); a
   change proves the table was rebuilt/rewritten. MySQL tries
   `innodb_tablespaces`, `innodb_tables`, and `innodb_sys_tables`, then
   falls back to the privilege-free `CREATE_TIME`; Oracle reads
-  `user_segments` (no extra privilege) then `dba_segments`. Missing
+  `user_objects` (no extra privilege) then `dba_objects`. Missing
   identities produce an informational finding with the catalog grant
   needed to restore full detection. MySQL `ALGORITHM=` clauses are
   additionally analyzed in the pre-flight check.
@@ -239,7 +239,7 @@ If a database container starts but does not become ready, inspect it with
 local scratch DSN or pass `--allow-remote-scratch` only when the remote target
 is disposable. For the deepest rewrite evidence on a `--dsn` database, grant
 the scratch user catalog access: MySQL `PROCESS` for the InnoDB tablespace
-views, Oracle `SELECT_CATALOG_ROLE` or `SELECT` on `DBA_SEGMENTS`. Both engines
+views, Oracle `SELECT_CATALOG_ROLE` or `SELECT` on `DBA_OBJECTS`. Both engines
 fall back to privilege-free signals and report the coverage gap when even
 those are unreadable.
 
